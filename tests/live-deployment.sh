@@ -29,12 +29,17 @@ printf '%s\n' "$token" | sudo -n "$apply"
 assert_secret
 before="$(readlink "$set_path")"
 
-if printf '%s\n' invalid | sudo -n "$apply"; then
+if rejection="$(printf '%s\n' invalid | sudo -n "$apply" 2>&1)"; then
   echo "The real CLI accepted an invalid token." >&2
+  exit 1
+fi
+if [[ "$rejection" != "Proton Pass token login failed" ]]; then
+  echo "The malformed PAT test failed for a reason other than token rejection." >&2
   exit 1
 fi
 test "$(readlink "$set_path")" = "$before"
 assert_secret
+echo "Malformed PAT rejected. The installed secret files were preserved."
 
 printf '%s\n' "$token" | sudo -n "$apply"
 unset token
