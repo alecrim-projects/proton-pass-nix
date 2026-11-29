@@ -1,0 +1,68 @@
+name: Integration tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NIXPKGS_URL: github:NixOS/nixpkgs/nixos-26.05
+
+jobs:
+  deployment:
+    if: github.repository == 'alecrim-projects/proton-pass-nix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: "system-features = nixos-test benchmark big-parallel kvm"
+      - name: Test deployment wrapper
+        run: bash tests/deploy-wrapper.sh
+      - name: Test deployment and offline restarts
+        run: |
+          nix build --impure --no-link --print-build-logs --expr '
+            let
+              pkgs = (builtins.getFlake (builtins.getEnv "NIXPKGS_URL")).legacyPackages.x86_64-linux;
+              project = (import ./flake.nix).outputs { self = {}; };
+            in project.lib.integrationTest pkgs
+          '
+
+  runner-image:
+    if: github.repository == 'alecrim-projects/proton-pass-nix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test the runner image
+        run: |
+          docker build -t proton-pass-nix-runner runner
+          docker run --rm -i --entrypoint bash proton-pass-nix-runner -es <<'EOF'
+          test "$(id -u)" -ne 0
+          ./bin/Runner.Listener --version
+          nix build --no-link --expr 'derivation {
+            name = "runner-smoke";
+            system = "x86_64-linux";
+            builder = "/bin/bash";
+            args = [ "-c" "printf ok > $out" ];
+          }'
+          EOF
+
+  live-vault:
+    if: >-
+      github.repository == 'alecrim-projects/proton-pass-nix' &&
+      github.event_name != 'pull_request' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    uses: ./.github/workflows/live-vault.yml
+    with:
+      repository: ${{ github.repository }}
+      commit: ${{ github.sha }}
+      environment: proton-pass-demo

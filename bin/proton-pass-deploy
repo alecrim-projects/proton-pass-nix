@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+usage() {
+  echo "Usage: proton-pass-deploy {login|switch|rotate} FLAKE#HOST [--target USER@HOST] [--token-file PATH]" >&2
+}
+
+if [[ "${1:-}" == --help ]]; then
+  usage
+  exit 0
+fi
+if [[ $# -lt 2 ]]; then
+  usage
+  exit 2
+fi
+
+action=$1
+case "$action" in
+  switch) output=protonPassDeployment ;;
+  login|rotate) output=protonPassSecrets ;;
+  *) usage; exit 2 ;;
+esac
+ref=$2
+flake=${ref%#*}
+host=${ref##*#}
+if [[ "$flake" == "$ref" || -z "$flake" || ! "$host" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+  usage
+  exit 2
+fi
+shift 2
+
+token_file=
+target=
+while [[ $# -gt 0 ]]; do
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    usage
+    exit 2
+  fi
+  case "$1" in
+    --token-file) token_file=$2 ;;
+    --target) target=$2 ;;
+    *) usage; exit 2 ;;
+  esac
+  shift 2
+done
+if [[ -n "$token_file" && ( ! -f "$token_file" || ! -r "$token_file" ) ]]; then
+  echo "Supply a readable Proton Pass token file with --token-file" >&2
+  exit 2
+fi
+if [[ -n "$target" && ! "$target" =~ ^([A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+  echo "Use an SSH hostname or alias, optionally prefixed with USER@" >&2
+  exit 2
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+nix build --no-update-lock-file --out-link "$work/result" -- \
+  "$flake#nixosConfigurations.\"$host\".config.system.build.$output"
+bundle="$work/result"
+if [[ "$output" == protonPassDeployment ]]; then
+  system="$(realpath "$bundle/system")"
+  bundle="$bundle/secrets"
+fi
+if [[ "$action" == login || -z "$token_file" ]]; then
+  if ! cli="$(type -P pass-cli)"; then
+    cli="$bundle/cli/bin/pass-cli"
+    echo "Using the bundled Proton Pass CLI" >&2
+  fi
+  if [[ "$action" == login ]]; then
+    env -u PROTON_PASS_PERSONAL_ACCESS_TOKEN "$cli" login
+    exit
+  fi
+  if [[ ! -s "$bundle/grants" ]]; then
+    echo "No Proton Pass item references found in the secret templates" >&2
+    exit 1
+  fi
+  if ! "$cli" info </dev/null >/dev/null 2>&1; then
+    if [[ ! -t 0 || ! -t 2 ]]; then
+      echo "No usable Proton Pass session. Run 'deploy login $ref' in a terminal, or supply --token-file for automation." >&2
+      exit 1
+    fi
+    printf 'No usable Proton Pass session. Start browser sign-in now? [y/N] ' >&2
+    if ! IFS= read -r answer || [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      echo "Sign in with 'deploy login $ref' before deploying." >&2
+      exit 1
+    fi
+    env -u PROTON_PASS_PERSONAL_ACCESS_TOKEN "$cli" login
+    if ! "$cli" info </dev/null >/dev/null 2>&1; then
+      echo "Could not verify the Proton Pass session after sign-in. Check the account and network connection." >&2
+      exit 1
+    fi
+  fi
+fi
+apply="$(realpath "$bundle/apply")"
+paths=("$apply")
+
+run_as_root() {
+  if [[ -n "$target" ]]; then
+    ssh -o BatchMode=yes -T "$target" sudo -n "$@"
+  elif [[ "$EUID" == 0 ]]; then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
+
+if [[ -n "$target" ]]; then
+  if [[ "$output" == protonPassDeployment ]]; then
+    paths+=("$system")
+  fi
+  NIX_SSHOPTS="${NIX_SSHOPTS:+$NIX_SSHOPTS }-o BatchMode=yes" nix copy --to "ssh://$target" "${paths[@]}"
+elif [[ "$EUID" != 0 ]]; then
+  sudo -v
+fi
+
+apply_args=()
+if [[ "$action" == rotate ]]; then
+  apply_args=(--report-changes)
+fi
+
+if [[ -n "$token_file" ]]; then
+  affected="$(run_as_root "$apply/bin/proton-pass-apply" "${apply_args[@]}" < "$token_file")"
+else
+  source "$(dirname "$0")/proton-pass-issuance.sh"
+  affected="$(with_proton_pat "$cli" "$bundle/grants" "$host" \
+    run_as_root "$apply/bin/proton-pass-apply" "${apply_args[@]}")"
+fi
+
+if [[ "$action" == rotate && -n "$affected" ]]; then
+  units=()
+  while IFS= read -r unit; do
+    if [[ ! "$unit" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*\.service$ ]]; then
+      echo "Secrets were installed, but the target reported an invalid service name" >&2
+      exit 1
+    fi
+    units+=("$unit")
+  done <<< "$affected"
+  if ! run_as_root systemctl try-restart -- "${units[@]}" </dev/null; then
+    printf 'Secrets were installed, but could not restart all affected services: %s\n' "${units[*]}" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$output" == protonPassDeployment ]]; then
+  run_as_root "$system/sw/bin/nix-env" --profile /nix/var/nix/profiles/system --set "$system" </dev/null
+  run_as_root "$system/bin/switch-to-configuration" switch </dev/null
+fi

@@ -1,0 +1,59 @@
+name: Live vault integration
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+      environment:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  NIXPKGS_URL: github:NixOS/nixpkgs/nixos-26.05
+
+jobs:
+  live-vault:
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify the test credential is configured
+        env:
+          PROTON_PASS_TEST_PAT: ${{ secrets.PROTON_PASS_TEST_PAT }}
+          VAULT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          if [[ -z "$PROTON_PASS_TEST_PAT" ]]; then
+            echo "Set PROTON_PASS_TEST_PAT in the $VAULT_ENVIRONMENT environment." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          # The PR environment must approve this exact commit before checkout.
+          allow-unsafe-pr-checkout: ${{ inputs.environment == 'proton-pass-pr' }}
+      - uses: cachix/install-nix-action@v32
+      - name: Build test deployment with the pinned CLI fallback
+        id: deployment
+        run: |
+          bundle=$(nix build --impure --no-link --print-out-paths --expr '
+            let
+              pkgs = (builtins.getFlake (builtins.getEnv "NIXPKGS_URL")).legacyPackages.x86_64-linux;
+            in import ./tests/live-deployment.nix { inherit pkgs; }
+          ')
+          "$bundle/cli/bin/pass-cli" --version
+          printf 'path=%s\n' "$bundle" >> "$GITHUB_OUTPUT"
+      - name: Test real Proton login, rendering, and installation
+        env:
+          PROTON_PASS_TEST_PAT: ${{ secrets.PROTON_PASS_TEST_PAT }}
+          BUNDLE: ${{ steps.deployment.outputs.path }}
+        run: bash tests/live-deployment.sh "$BUNDLE"

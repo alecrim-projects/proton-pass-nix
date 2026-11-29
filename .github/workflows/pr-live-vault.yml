@@ -1,0 +1,67 @@
+name: Pull request live vault
+
+on:
+  workflow_run:
+    workflows: [Integration tests]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: live-pr-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  queue:
+    if: >-
+      github.repository == 'alecrim-projects/proton-pass-nix' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.path == '.github/workflows/test.yml' ||
+       startsWith(github.event.workflow_run.path, '.github/workflows/test.yml@'))
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish pending status on the PR commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_SHA: ${{ github.event.workflow_run.head_sha }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$PR_SHA" \
+            -f state=pending -f context=proton-pass/live-pr \
+            -f description='Waiting for an approved live vault test' \
+            -f target_url="$STATUS_URL" >/dev/null
+
+  live-vault:
+    name: Live vault for ${{ github.event.workflow_run.head_sha }}
+    needs: queue
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live-vault.yml
+    with:
+      repository: ${{ github.event.workflow_run.head_repository.full_name }}
+      commit: ${{ github.event.workflow_run.head_sha }}
+      environment: proton-pass-pr
+
+  report:
+    if: always() && needs.queue.result == 'success'
+    needs: [queue, live-vault]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish live test result on the PR commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_SHA: ${{ github.event.workflow_run.head_sha }}
+          TEST_RESULT: ${{ needs.live-vault.result }}
+          STATUS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          state=failure
+          if [[ "$TEST_RESULT" == success ]]; then
+            state=success
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$PR_SHA" \
+            -f state="$state" -f context=proton-pass/live-pr \
+            -f description="Live vault test: $TEST_RESULT" \
+            -f target_url="$STATUS_URL" >/dev/null

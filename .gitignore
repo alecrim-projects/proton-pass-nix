@@ -1,0 +1,25 @@
+# Nix build links
+/result
+/result-*
+
+# Local environment and credentials
+/.direnv/
+/.env
+/.env.*
+!/.env.example
+!/.env.sample
+/.aws/
+*.token
+*.pat
+
+# Local agent configuration
+/.agents/
+/.codex/
+
+# Editor and Python test artifacts
+*~
+*.swp
+*.swo
+.DS_Store
+__pycache__/
+.pytest_cache/

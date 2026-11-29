@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+wrapper="$(realpath "$(dirname "$0")/../bin/proton-pass-deploy")"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+export FIXTURE="$work"
+export PATH="$work/bin:$PATH"
+
+mkdir -p "$work"/{bin,secrets,apply/bin,cli/bin,system/bin,system/sw/bin,bundle}
+ln -s "$work/apply" "$work/secrets/apply"
+ln -s "$work/cli" "$work/secrets/cli"
+printf '%s\t%s\n' 'Demo Vault' 'Demo Item' > "$work/secrets/grants"
+ln -s "$work/secrets" "$work/bundle/secrets"
+ln -s "$work/system" "$work/bundle/system"
+printf '%s\n' 'pst_test::key' > "$work/token"
+
+cat > "$work/bin/nix" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  build)
+    test "$2" = --no-update-lock-file
+    test "$3" = --out-link
+    printf '%s\n' build >> "$FIXTURE/events"
+    case "$6" in
+      '.#nixosConfigurations."test".config.system.build.protonPassDeployment') link=bundle ;;
+      '.#nixosConfigurations."test".config.system.build.protonPassSecrets') link=secrets ;;
+      *) exit 1 ;;
+    esac
+    ln -s "$FIXTURE/$link" "$4"
+    ;;
+  copy)
+    test "$3" = ssh://deployer@test
+    printf '%s\n' copy >> "$FIXTURE/events"
+    ;;
+  *) exit 1 ;;
+esac
+MOCK
+cat > "$work/bin/sudo" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == -v ]]; then exit 0; fi
+test "$1" = -n
+shift
+exec "$@"
+MOCK
+cat > "$work/bin/ssh" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+test "$1 $2 $3 $4" = '-o BatchMode=yes -T deployer@test'
+shift 4
+exec "$@"
+MOCK
+cat > "$work/apply/bin/proton-pass-apply" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' apply >> "$FIXTURE/events"
+test "$(cat)" = pst_test::key
+test "${FAIL_INSTALL:-0}" = 0
+if [[ $# -gt 0 ]]; then
+  test "$*" = --report-changes
+  printf '%s\n' compare >> "$FIXTURE/events"
+  if [[ "${UNCHANGED:-0}" == 0 ]]; then
+    printf '%s\n' consumer.service
+  fi
+fi
+MOCK
+cat > "$work/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+test "$*" = 'try-restart -- consumer.service'
+printf '%s\n' restart >> "$FIXTURE/events"
+test "${FAIL_RESTART:-0}" = 0
+MOCK
+cat > "$work/cli/bin/pass-cli" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  info)
+    printf '%s\n' info >> "$FIXTURE/events"
+    [[ "${LOGGED_OUT:-0}" == 0 || -f "$FIXTURE/authenticated" ]]
+    exit
+    ;;
+  login)
+    printf '%s\n' login >> "$FIXTURE/events"
+    touch "$FIXTURE/authenticated"
+    exit
+    ;;
+esac
+test "$1" = pat
+case "$2" in
+  create)
+    test "$3" = --name
+    test "$5 $6 $7 $8" = '--expiration 1h --output human'
+    printf '%s' "$4" > "$FIXTURE/issued"
+    printf '%s\n' create >> "$FIXTURE/events"
+    printf '%s\n' 'PROTON_PASS_PERSONAL_ACCESS_TOKEN=pst_test::key'
+    ;;
+  list)
+    printf '%s\n' list >> "$FIXTURE/events"
+    printf -- '- [demo-id]: %s (expires: soon)\n' "$(cat "$FIXTURE/issued")"
+    ;;
+  access)
+    test "$3 $4 $5" = 'grant --personal-access-token-id demo-id'
+    test "$6" = --vault-name
+    test "$7" = 'Demo Vault'
+    test "$8" = --item-title
+    test "$9" = 'Demo Item'
+    test "${10} ${11}" = '--role viewer'
+    printf '%s\n' grant >> "$FIXTURE/events"
+    test "${FAIL_GRANT:-0}" = 0
+    ;;
+  delete)
+    test "$3 $4" = '--personal-access-token-id demo-id'
+    printf '%s\n' revoke >> "$FIXTURE/events"
+    test "${FAIL_REVOKE:-0}" = 0
+    rm "$FIXTURE/issued"
+    ;;
+  *) exit 1 ;;
+esac
+MOCK
+cat > "$work/system/sw/bin/nix-env" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+test "$*" = "--profile /nix/var/nix/profiles/system --set $FIXTURE/system"
+printf '%s\n' profile >> "$FIXTURE/events"
+MOCK
+cat > "$work/system/bin/switch-to-configuration" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+test "$1" = switch
+printf '%s\n' switch >> "$FIXTURE/events"
+MOCK
+chmod +x "$work"/{bin/*,apply/bin/*,cli/bin/*,system/bin/*,system/sw/bin/*}
+
+assert_events() {
+  diff -u <(printf '%s\n' "$@") "$work/events"
+  rm "$work/events"
+}
+
+ln -s "$work/cli/bin/pass-cli" "$work/bin/pass-cli"
+# Issuance must use the controller CLI even when the bundle contains a different CLI.
+mkdir -p "$work/other-cli/bin"
+cat > "$work/other-cli/bin/pass-cli" <<'MOCK'
+#!/usr/bin/env bash
+exit 99
+MOCK
+chmod +x "$work/other-cli/bin/pass-cli"
+ln -sfn "$work/other-cli" "$work/secrets/cli"
+"$wrapper" login .#test
+assert_events build login
+"$wrapper" switch .#test --token-file "$work/token"
+assert_events build apply profile switch
+"$wrapper" switch .#test --target deployer@test
+assert_events build info copy create list grant apply revoke profile switch
+"$wrapper" rotate .#test --target deployer@test
+assert_events build info copy create list grant apply compare revoke restart
+
+if FAIL_GRANT=1 "$wrapper" switch .#test; then exit 1; fi
+assert_events build info create list grant revoke
+if FAIL_INSTALL=1 "$wrapper" switch .#test; then exit 1; fi
+assert_events build info create list grant apply revoke
+if FAIL_REVOKE=1 "$wrapper" switch .#test; then exit 1; fi
+assert_events build info create list grant apply revoke revoke
+
+UNCHANGED=1 "$wrapper" rotate .#test
+assert_events build info create list grant apply compare revoke
+if FAIL_RESTART=1 "$wrapper" rotate .#test; then exit 1; fi
+assert_events build info create list grant apply compare revoke restart
+
+rm -f "$work/authenticated"
+if LOGGED_OUT=1 "$wrapper" switch .#test --target deployer@test </dev/null 2>"$work/error"; then exit 1; fi
+assert_events build info
+grep -q 'No usable Proton Pass session' "$work/error"
+
+printf 'yes\n' | LOGGED_OUT=1 script -q -e -c "'$wrapper' rotate .#test --target deployer@test" /dev/null
+assert_events build info login info copy create list grant apply compare revoke restart
+
+rm "$work/bin/pass-cli"
+ln -sfn "$work/cli" "$work/secrets/cli"
+for tool in bash env mktemp rm ln touch; do
+  ln -s "$(type -P "$tool")" "$work/bin/$tool"
+done
+PATH="$work/bin" "$wrapper" login .#test
+assert_events build login
