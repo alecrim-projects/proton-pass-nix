@@ -3,7 +3,7 @@ with_proton_pat() (
   set -euo pipefail
   local cli=$1 grants=$2 host=$3
   shift 3
-  local pat_name pat_id= nonce
+  local pat_name pat_id="" nonce
   nonce="$(cat /proc/sys/kernel/random/uuid)"
   pat_name="nixos-$host-$nonce"
 
@@ -28,6 +28,8 @@ with_proton_pat() (
     pat_name=
   }
 
+  # Bash calls this function through the EXIT trap.
+  # shellcheck disable=SC2329
   cleanup_pat() {
     local status=$?
     if [[ -n "$pat_name" ]] && ! revoke_pat; then
