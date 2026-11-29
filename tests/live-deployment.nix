@@ -2,9 +2,10 @@
 
 let
   host = import (pkgs.path + "/nixos/lib/eval-config.nix") {
-    system = pkgs.stdenv.hostPlatform.system;
+    system = null;
     modules = [
       ../module.nix
+      (pkgs.path + "/nixos/modules/misc/nixpkgs/read-only.nix")
       {
         # Exercise the module default on a package set without the CLI.
         nixpkgs.pkgs = builtins.removeAttrs pkgs [ "proton-pass-cli" ];
@@ -17,4 +18,6 @@ let
     ];
   };
 in
+assert host.config.services.proton-pass-secrets.package.drvPath
+  == (pkgs.callPackage ../pass-cli.nix { }).drvPath;
 host.config.system.build.protonPassSecrets
