@@ -38,6 +38,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/live-vault.yml
+    secrets:
+      PROTON_PASS_TEST_PAT: ${{ secrets.PROTON_PASS_TEST_PAT }}
     with:
       repository: ${{ github.event.workflow_run.head_repository.full_name }}
       commit: ${{ github.event.workflow_run.head_sha }}

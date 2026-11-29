@@ -12,6 +12,9 @@ on:
       environment:
         type: string
         required: true
+    secrets:
+      PROTON_PASS_TEST_PAT:
+        required: true
 
 permissions:
   contents: read
