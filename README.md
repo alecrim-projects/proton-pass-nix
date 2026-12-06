@@ -114,8 +114,34 @@ Use the wrapper for remote deployment from a workstation with a Proton Pass
 session, or for a local deployment without a configured native issuer:
 
 ```sh
-nix run github:alecrim-projects/proton-pass-nix#deploy -- switch .#HOST
+nix run --inputs-from . proton-pass-nix#deploy -- switch .#HOST
 ```
+
+Run this from the host flake's directory. `--inputs-from .` takes the wrapper
+from the revision locked in that flake's `flake.lock`, so a change to this
+repository's default branch does not run on your machine until you update the
+lock. This needs two things:
+
+* The input is named `proton-pass-nix`. Under any other name, Nix looks the
+  name up in the flake registries instead.
+* The input is already in `flake.lock` and matches `flake.nix`. If Nix warns
+  that it is not writing a modified lock file, it resolved something the lock
+  did not pin, such as a missing input or one whose URL changed, and runs the
+  current revision. Stop, run `nix flake lock`, review the change, and run the
+  command again.
+
+Alternatively, re-export the app from the host flake, repeating the `apps`
+line for each system you deploy from:
+
+```nix
+outputs = { self, proton-pass-nix, ... }: {
+  apps.x86_64-linux.deploy = proton-pass-nix.apps.x86_64-linux.deploy;
+  # nixosConfigurations and other outputs as before
+};
+```
+
+and run it with `nix run --no-update-lock-file .#deploy -- switch .#HOST`. With
+`--no-update-lock-file`, Nix refuses to run if the input is not locked.
 
 Append `--target USER@HOST` for a remote deployment. The SSH account needs
 permission to receive Nix closures and run the deployment and activation
@@ -159,7 +185,7 @@ rendered contents changed. Stopped services stay stopped. If a restart fails,
 the new files remain installed and the command reports the affected services.
 
 ```sh
-nix run github:alecrim-projects/proton-pass-nix#deploy -- rotate .#HOST
+nix run --inputs-from . proton-pass-nix#deploy -- rotate .#HOST
 ```
 
 Append `--target USER@HOST` for a remote rotation. The SSH account also needs
