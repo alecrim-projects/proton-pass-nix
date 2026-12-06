@@ -14,6 +14,7 @@ printf '%s\t%s\n' 'Demo Vault' 'Demo Item' > "$work/secrets/grants"
 ln -s "$work/secrets" "$work/bundle/secrets"
 ln -s "$work/system" "$work/bundle/system"
 printf '%s\n' 'pst_test::key' > "$work/token"
+chmod 600 "$work/token"
 
 cat > "$work/bin/nix" <<'MOCK'
 #!/usr/bin/env bash
@@ -29,6 +30,12 @@ case "$1" in
       *) exit 1 ;;
     esac
     ln -s "$FIXTURE/$link" "$4"
+    # Replace the token path while the wrapper is building.
+    if [[ -n "${SWAP_TOKEN:-}" ]]; then
+      printf '%s\n' 'pst_swapped::key' > "$FIXTURE/swapped"
+      chmod 600 "$FIXTURE/swapped"
+      mv -fT "$FIXTURE/swapped" "$SWAP_TOKEN"
+    fi
     ;;
   copy)
     test "$3" = ssh://deployer@test
@@ -83,6 +90,7 @@ case "$1" in
     exit
     ;;
   login)
+    token-fd-closed $$
     printf '%s\n' login >> "$FIXTURE/events"
     touch "$FIXTURE/authenticated"
     exit
@@ -124,13 +132,27 @@ cat > "$work/system/sw/bin/nix-env" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 test "$*" = "--profile /nix/var/nix/profiles/system --set $FIXTURE/system"
+token-fd-closed $$
 printf '%s\n' profile >> "$FIXTURE/events"
 MOCK
 cat > "$work/system/bin/switch-to-configuration" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 test "$1" = switch
+token-fd-closed $$
 printf '%s\n' switch >> "$FIXTURE/events"
+MOCK
+# Commands after apply, and login, must not inherit the token file descriptor.
+cat > "$work/bin/token-fd-closed" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+for fd in "/proc/$1/fd/"*; do
+  target="$(readlink "$fd" || true)"
+  if [[ "$target" == "$FIXTURE"/token* ]]; then
+    echo "Process $1 holds the token file as $fd" >&2
+    exit 1
+  fi
+done
 MOCK
 chmod +x "$work"/{bin/*,apply/bin/*,cli/bin/*,system/bin/*,system/sw/bin/*}
 
@@ -152,6 +174,53 @@ ln -sfn "$work/other-cli" "$work/secrets/cli"
 assert_events build login
 "$wrapper" switch .#test --token-file "$work/token"
 assert_events build apply profile switch
+"$wrapper" login .#test --token-file "$work/token"
+assert_events build login
+
+# The token file is opened once, before the build, and that descriptor is sent.
+cp -p "$work/token" "$work/token-original"
+SWAP_TOKEN="$work/token" "$wrapper" switch .#test --token-file "$work/token"
+assert_events build apply profile switch
+grep -qx 'pst_swapped::key' "$work/token"
+mv -fT "$work/token-original" "$work/token"
+# Symlinked token files are accepted, and replacing the link has no effect.
+cp -p "$work/token" "$work/token-target"
+ln -s "$work/token-target" "$work/token-link"
+SWAP_TOKEN="$work/token-link" "$wrapper" switch .#test --token-file "$work/token-link"
+assert_events build apply profile switch
+test ! -L "$work/token-link"
+rm "$work/token-link" "$work/token-target"
+# Group-readable files are accepted.
+chmod 640 "$work/token"
+"$wrapper" switch .#test --token-file "$work/token"
+assert_events build apply profile switch
+# Others' access, group write, other owners and non-regular files are rejected
+# before anything is built.
+reject_token() {
+  if "$wrapper" switch .#test --token-file "$1" 2>"$work/error"; then exit 1; fi
+  test ! -e "$work/events"
+  grep -q "$2" "$work/error"
+}
+chmod 644 "$work/token"
+reject_token "$work/token" 'not be accessible to others'
+chmod 604 "$work/token"
+reject_token "$work/token" 'not be accessible to others'
+chmod 620 "$work/token"
+reject_token "$work/token" 'writable by its group'
+chmod 600 "$work/token"
+reject_token "$work/missing" 'Supply a readable'
+reject_token /dev/null 'regular file'
+mkdir -p "$work/other-owner"
+real_stat="$(type -P stat)"
+cat > "$work/other-owner/stat" <<MOCK
+#!/usr/bin/env bash
+set -eu
+read -r _ mode < <("$real_stat" "\$@")
+printf '%s %s\n' 4242 "\$mode"
+MOCK
+chmod +x "$work/other-owner/stat"
+PATH="$work/other-owner:$PATH" reject_token "$work/token" 'owned by you or root'
+
 "$wrapper" switch .#test --target deployer@test
 assert_events build info copy create list grant apply revoke profile switch
 "$wrapper" rotate .#test --target deployer@test

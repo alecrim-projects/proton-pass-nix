@@ -193,7 +193,12 @@ permission to run `systemctl try-restart` via passwordless sudo.
 
 For headless automation with an existing PAT, pass `--token-file "$TOKEN_FILE"`
 to either `switch` or `rotate`. The target still receives the PAT only for
-rendering. The caller manages the lifetime of a supplied PAT.
+rendering. The caller manages the lifetime of a supplied PAT. The command
+opens the file once, before building, and sends that open file to the target,
+so replacing the path during the build has no effect. It refuses the file
+unless the opened file is a regular file owned by you or root, with no access
+for other users and no group write permission. Symlinks are followed, and
+group-readable files are accepted.
 
 Installation publishes the new secret set atomically. Installation and
 system activation are separate operations, so a failed activation can

@@ -44,14 +44,46 @@ while [[ $# -gt 0 ]]; do
   esac
   shift 2
 done
-if [[ -n "$token_file" && ( ! -f "$token_file" || ! -r "$token_file" ) ]]; then
-  echo "Supply a readable Proton Pass token file with --token-file" >&2
-  exit 2
-fi
 if [[ -n "$target" && ! "$target" =~ ^([A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
   echo "Use an SSH hostname or alias, optionally prefixed with USER@" >&2
   exit 2
 fi
+
+# Open the token file once and check the opened file, not the path, so a
+# later change to the path cannot alter what reaches the target.
+token_fd=
+if [[ -n "$token_file" ]]; then
+  if ! { exec {token_fd}<"$token_file"; } 2>/dev/null; then
+    echo "Supply a readable Proton Pass token file with --token-file" >&2
+    exit 2
+  fi
+  if ! token_stat="$(stat -c '%u %f' - <&"$token_fd")"; then
+    echo "Could not inspect the Proton Pass token file" >&2
+    exit 2
+  fi
+  token_owner=${token_stat% *}
+  token_mode=$((16#${token_stat#* }))
+  if (( (token_mode & 8#170000) != 8#100000 )); then
+    echo "The Proton Pass token file must be a regular file" >&2
+    exit 2
+  fi
+  if [[ "$token_owner" != "$EUID" && "$token_owner" != 0 ]]; then
+    echo "The Proton Pass token file must be owned by you or root" >&2
+    exit 2
+  fi
+  if (( token_mode & 8#027 )); then
+    echo "The Proton Pass token file must not be accessible to others or writable by its group (try chmod 600)" >&2
+    exit 2
+  fi
+fi
+# Keep the token descriptor away from commands that do not need it.
+without_token_fd() {
+  if [[ -n "$token_fd" ]]; then
+    "$@" {token_fd}<&-
+  else
+    "$@"
+  fi
+}
 
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
@@ -59,7 +91,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-nix build --no-update-lock-file --out-link "$work/result" -- \
+without_token_fd nix build --no-update-lock-file --out-link "$work/result" -- \
   "$flake#nixosConfigurations.\"$host\".config.system.build.$output"
 bundle="$work/result"
 if [[ "$output" == protonPassDeployment ]]; then
@@ -72,7 +104,7 @@ if [[ "$action" == login || -z "$token_file" ]]; then
     echo "Using the bundled Proton Pass CLI" >&2
   fi
   if [[ "$action" == login ]]; then
-    env -u PROTON_PASS_PERSONAL_ACCESS_TOKEN "$cli" login
+    without_token_fd env -u PROTON_PASS_PERSONAL_ACCESS_TOKEN "$cli" login
     exit
   fi
   if [[ ! -s "$bundle/grants" ]]; then
@@ -113,7 +145,7 @@ if [[ -n "$target" ]]; then
   if [[ "$output" == protonPassDeployment ]]; then
     paths+=("$system")
   fi
-  NIX_SSHOPTS="${NIX_SSHOPTS:+$NIX_SSHOPTS }-o BatchMode=yes" nix copy --to "ssh://$target" "${paths[@]}"
+  NIX_SSHOPTS="${NIX_SSHOPTS:+$NIX_SSHOPTS }-o BatchMode=yes" without_token_fd nix copy --to "ssh://$target" "${paths[@]}"
 elif [[ "$EUID" != 0 ]]; then
   sudo -v
 fi
@@ -124,7 +156,10 @@ if [[ "$action" == rotate ]]; then
 fi
 
 if [[ -n "$token_file" ]]; then
-  affected="$(run_as_root "$apply/bin/proton-pass-apply" "${apply_args[@]}" < "$token_file")"
+  affected="$(run_as_root "$apply/bin/proton-pass-apply" "${apply_args[@]}" <&"$token_fd" {token_fd}<&-)"
+  # Later commands, possibly run as root, must not be able to reread it.
+  exec {token_fd}<&-
+  token_fd=
 else
   source "$(dirname "$0")/proton-pass-issuance.sh"
   affected="$(with_proton_pat "$cli" "$bundle/grants" "$host" \
