@@ -77,33 +77,65 @@ startup and identify which services to restart after rotation.
 ## Deploy with a local `nixos-rebuild switch`
 
 On a NixOS release that supports `system.preSwitchChecks`, enable the native
-hook by naming an existing account on the host being activated:
+hook by naming an account on the host being activated. The issuer keeps a full
+Proton Pass session in its home directory, with the session key in plaintext
+beside it, so give it a dedicated system account: a private home, no login
+shell, no password and nothing else running as it.
 
 ```nix
-services.proton-pass-secrets.vaultUser = "alice";
+users.users.proton-pass-issuer = {
+  isSystemUser = true;
+  group = "proton-pass-issuer";
+  home = "/var/lib/proton-pass-issuer";
+  createHome = true; # mode 0700
+};
+users.groups.proton-pass-issuer = { };
+
+services.proton-pass-secrets = {
+  enable = true;
+  vaultUser = "proton-pass-issuer";
+};
 ```
 
-Replace `alice` with the account name. As that user, sign in once to the
-dedicated Proton Pass session on that host:
+The module warns when `vaultUser` is `root` or a user declared with
+`isNormalUser = true`, because every program that account runs can take over
+the session.
 
-```sh
-PROTON_PASS_KEY_PROVIDER=fs \
-PROTON_PASS_SESSION_DIR="$HOME/.local/share/proton-pass-nix/issuer" \
-nix run github:alecrim-projects/proton-pass-nix#deploy -- login .#HOST
-```
+Set the issuer up in this order, because the pre-switch hook needs a signed-in
+session before it can install the first secret set:
 
-After signing in, use the ordinary rebuild command:
+1. Switch to a generation with the account, `enable` and `vaultUser`, but
+   without `files`. This installs the `proton-pass-issuer` helper.
+2. Sign the account in to the dedicated Proton Pass session:
 
-```sh
-sudo nixos-rebuild switch --flake .#HOST
-```
+   ```sh
+   sudo proton-pass-issuer login
+   ```
+
+3. Declare `files` and use the ordinary rebuild command:
+
+   ```sh
+   sudo nixos-rebuild switch --flake .#HOST
+   ```
+
+The helper runs `pass-cli` as the issuer account and accepts only `login`,
+`logout` and `info`, and only from root. It passes on only `PATH`, `TERM`, the
+locale, proxy and TLS certificate variables, takes `HOME` from the account
+database and starts in `/`, so the caller's other variables (including any
+`PROTON_PASS_*` and `XDG_*`) and working directory do not reach the account. The session lives in `~/.local/share/proton-pass-nix/issuer` in the
+account's home, so an existing `vaultUser` keeps its session.
 
 If the configuration needs a secret set that has yet to be installed, the
 hook issues a temporary viewer PAT,
 renders and verifies the files, and revokes the PAT before activation. A
 failed fetch stops the switch. Rebuilds that reuse an installed set can run
-offline. The `#deploy login` command is only for signing in. After that,
-`nixos-rebuild switch` handles both secret installation and system activation.
+offline.
+
+A dedicated account keeps desktop applications and other programs of your
+login user away from the session. It does not narrow what the Proton account
+can reach, and it does not protect the session from root on that host: root
+can read the session and its key, and act as the issuer. Use a Proton account
+that holds only what the hosts need.
 
 With `nixos-rebuild --target-host`, the pre-switch hook runs on the remote host.
 If the session stays on your workstation, use the wrapper.

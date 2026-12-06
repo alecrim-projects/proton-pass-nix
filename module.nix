@@ -144,15 +144,62 @@ let
     ) files))));
 
   issuer = pkgs.writeShellScript "proton-pass-local-issuer" ''
+    umask 077
     unset PROTON_PASS_PERSONAL_ACCESS_TOKEN
     export PROTON_PASS_KEY_PROVIDER=fs
     export PROTON_PASS_SESSION_DIR="$HOME/.local/share/proton-pass-nix/issuer"
     exec ${cfg.package}/bin/pass-cli "$@"
   '';
 
+  # Runs as root. runuser keeps most of the caller's environment and its
+  # working directory, so replace them before changing UID.
   issuerCli = pkgs.writeShellScript "proton-pass-issuer-cli" ''
-    exec ${pkgs.util-linux}/bin/runuser -u ${escapeShellArg cfg.vaultUser} -- ${issuer} "$@"
+    set -euo pipefail
+    if ! entry="$(${pkgs.getent}/bin/getent passwd ${escapeShellArg cfg.vaultUser})"; then
+      echo ${escapeShellArg "The Proton Pass issuer account ${cfg.vaultUser} does not exist"} >&2
+      exit 1
+    fi
+    IFS=: read -r _ _ _ _ _ home _ <<< "$entry"
+    if [[ "$home" != /* ]]; then
+      echo ${escapeShellArg "The Proton Pass issuer account ${cfg.vaultUser} has no absolute home directory"} >&2
+      exit 1
+    fi
+    # Keep only what the CLI needs; anything running as the issuer can read
+    # the rest from /proc. Remove the others by name, so no value reaches a
+    # command line, and read the names from the environment itself, because
+    # names that are not shell identifiers still reach child processes.
+    drop=()
+    while IFS= read -r -d "" variable; do
+      name="''${variable%%=*}"
+      case "$name" in
+        PATH|TERM|LANG|LC_*|LOCALE_ARCHIVE|SSL_CERT_FILE|SSL_CERT_DIR|NIX_SSL_CERT_FILE) ;;
+        http_proxy|https_proxy|all_proxy|no_proxy) ;;
+        HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY) ;;
+        "") ;;
+        *) drop+=(-u "$name") ;;
+      esac
+    done < <(${pkgs.coreutils}/bin/env -0)
+    cd /
+    exec ${pkgs.coreutils}/bin/env "''${drop[@]}" HOME="$home" \
+      ${pkgs.util-linux}/bin/runuser -u ${escapeShellArg cfg.vaultUser} -- ${issuer} "$@"
   '';
+
+  # Exactly these subcommands: arbitrary arguments would hand out the
+  # issuer's whole Proton Pass authority to whoever may run the helper.
+  issuerHelper = pkgs.writeShellApplication {
+    name = "proton-pass-issuer";
+    text = ''
+      if [[ $# != 1 || ! "$1" =~ ^(login|logout|info)$ ]]; then
+        echo "Usage: proton-pass-issuer {login|logout|info}" >&2
+        exit 2
+      fi
+      if [[ "$EUID" != 0 ]]; then
+        echo "Run proton-pass-issuer as root, for example with sudo" >&2
+        exit 1
+      fi
+      exec ${issuerCli} "$1"
+    '';
+  };
 
   fetchForSwitch = pkgs.writeShellApplication {
     name = "proton-pass-fetch-for-switch";
@@ -165,7 +212,7 @@ let
         exit 1
       fi
       if ! ${issuerCli} info </dev/null >/dev/null 2>&1; then
-        echo "The configured Proton Pass issuer has no usable session. Sign in on this host before switching." >&2
+        echo "The configured Proton Pass issuer has no usable session. Sign in with 'sudo proton-pass-issuer login' on this host before switching." >&2
         exit 1
       fi
       with_proton_pat ${issuerCli} ${grants} ${escapeShellArg config.networking.hostName} ${apply}/bin/proton-pass-apply
@@ -198,7 +245,9 @@ in {
       example = "deploy";
       description = ''
         Existing local account whose dedicated Proton Pass session can issue
-        temporary tokens for a native NixOS switch.
+        temporary tokens for a native NixOS switch. Use a dedicated system
+        account with a private home; sign it in with
+        `sudo proton-pass-issuer login`.
       '';
     };
 
@@ -249,7 +298,17 @@ in {
       "Use proton-pass-deploy switch to issue a temporary token and install the secrets before switching.")
   ];
 
-  config = mkIf (cfg.enable && cfg.files != { }) (lib.mkMerge [ {
+  config = lib.mkMerge [
+    (mkIf cfg.enable {
+      warnings = lib.optionals (cfg.vaultUser != null) (
+        lib.optional (cfg.vaultUser == "root")
+          "services.proton-pass-secrets.vaultUser is root, so the Proton Pass session is open to everything that runs as root. Use a dedicated system account as described in the proton-pass-nix README."
+        ++ lib.optional (config.users.users.${cfg.vaultUser}.isNormalUser or false)
+          "services.proton-pass-secrets.vaultUser names the normal user ${cfg.vaultUser}, so every program that user runs can take over the Proton Pass session. Use a dedicated system account as described in the proton-pass-nix README."
+      );
+      environment.systemPackages = lib.optional (cfg.vaultUser != null) issuerHelper;
+    })
+    (mkIf (cfg.enable && cfg.files != { }) (lib.mkMerge [ {
     assertions = [{
       assertion = builtins.attrNames files == builtins.attrNames cfg.files;
       message = "Proton Pass secret names must start with an ASCII letter or digit and contain at most 80 letters, digits, dots, underscores or hyphens.";
@@ -283,5 +342,6 @@ in {
         ''}
       fi
     '';
-  }) ]);
+  }) ]))
+  ];
 }

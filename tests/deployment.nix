@@ -2,6 +2,40 @@
 # is a systemd-nspawn container, which runs on hosts without KVM.
 { pkgs, container ? false }:
 
+let
+  inherit (pkgs) lib;
+  # Evaluates a host without files, as during the issuer bootstrap.
+  evalIssuerHost = vaultUser: users: (pkgs.nixos [ ../module.nix {
+    boot.isContainer = true;
+    system.stateVersion = lib.trivial.release;
+    services.proton-pass-secrets = { enable = true; inherit vaultUser; };
+    users.users = users;
+    users.groups.proton-pass-issuer = { };
+  } ]).config;
+  issuerWarnings = config:
+    lib.filter (lib.hasPrefix "services.proton-pass-secrets.vaultUser") config.warnings;
+  hasIssuerHelper = config:
+    lib.any (package: lib.getName package == "proton-pass-issuer") config.environment.systemPackages;
+  rootHost = evalIssuerHost "root" { };
+  normalHost = evalIssuerHost "alice" { alice.isNormalUser = true; };
+  systemHost = evalIssuerHost "proton-pass-issuer" {
+    proton-pass-issuer = { isSystemUser = true; group = "proton-pass-issuer"; };
+  };
+  plainHost = evalIssuerHost null { };
+in
+assert lib.assertMsg (lib.length (issuerWarnings rootHost) == 1
+  && lib.hasInfix "vaultUser is root" (lib.head (issuerWarnings rootHost)))
+  "vaultUser = root must produce one warning";
+assert lib.assertMsg (lib.length (issuerWarnings normalHost) == 1
+  && lib.hasInfix "normal user alice" (lib.head (issuerWarnings normalHost)))
+  "a normal vaultUser must produce one warning";
+assert lib.assertMsg (issuerWarnings systemHost == [ ])
+  "a dedicated system vaultUser must produce no warning";
+assert lib.assertMsg (hasIssuerHelper systemHost && hasIssuerHelper rootHost)
+  "proton-pass-issuer must be installed with vaultUser and no files";
+assert lib.assertMsg (!hasIssuerHelper plainHost)
+  "proton-pass-issuer must not be installed without vaultUser";
+
 pkgs.testers.runNixOSTest {
   name = "proton-pass-deployment";
 
@@ -9,14 +43,33 @@ pkgs.testers.runNixOSTest {
     let
       mockCli = pkgs.writeShellApplication {
         name = "pass-cli";
-        runtimeInputs = [ pkgs.coreutils ];
+        runtimeInputs = [ pkgs.coreutils pkgs.gnugrep ];
         text = ''
+          # Records what the issuer CLI sees after crossing to its account.
+          record() {
+            {
+              printf 'cwd=%s\n' "$(pwd -P)"
+              printf 'user=%s\n' "$(id -un)"
+              printf 'umask=%s\n' "$(umask)"
+              env | grep -E '^(HOME|PROTON_PASS_|XDG_)' | LC_ALL=C sort
+            } > "$HOME/last-call"
+            env -0 | while IFS= read -r -d "" variable; do
+              printf '%s\n' "''${variable%%=*}"
+            done | LC_ALL=C sort > "$HOME/last-names"
+          }
           case "$1" in
             info)
-              test -f "$HOME/issuer-authenticated"
+              record
+              test -f "$PROTON_PASS_SESSION_DIR/authenticated"
+              ;;
+            logout)
+              record
+              [[ "$#" == 1 ]]
+              rm -rf -- "$PROTON_PASS_SESSION_DIR"
               ;;
             pat)
-              test -f "$HOME/issuer-authenticated"
+              record
+              test -f "$PROTON_PASS_SESSION_DIR/authenticated"
               case "$2" in
                 create)
                   printf '%s' "$4" > "$HOME/issued"
@@ -37,6 +90,14 @@ pkgs.testers.runNixOSTest {
               esac
               ;;
             login)
+              if [[ -z "''${PROTON_PASS_PERSONAL_ACCESS_TOKEN:-}" ]]; then
+                # The issuer's interactive sign-in.
+                record
+                [[ "$#" == 1 && -t 0 ]]
+                mkdir -p -- "$PROTON_PASS_SESSION_DIR"
+                touch -- "$PROTON_PASS_SESSION_DIR/authenticated"
+                exit 0
+              fi
               [[ "$#" == 1 && "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" =~ ^(test-token|rotated-token|reject-injection|pst_fixture::key)$ ]]
               printf '%s\n' "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" > "$PROTON_PASS_SESSION_DIR"
               ;;
@@ -60,17 +121,20 @@ pkgs.testers.runNixOSTest {
       services.proton-pass-secrets = {
         enable = true;
         package = mockCli;
-        vaultUser = "issuer";
+        vaultUser = "proton-pass-issuer";
         files.password = {
           template = "{{ pass://Test/Service/password }}";
           services = [ "consumer" "idle-consumer" ];
         };
       };
 
-      users.users.issuer = {
-        isNormalUser = true;
+      users.users.proton-pass-issuer = {
+        isSystemUser = true;
+        group = "proton-pass-issuer";
+        home = "/var/lib/proton-pass-issuer";
         createHome = true;
       };
+      users.groups.proton-pass-issuer = { };
       environment.etc."proton-pass-test-path".text = secret.path;
       environment.etc."proton-pass-test-check".source = config.system.preSwitchChecksScript;
       environment.etc."proton-pass-test-apply".source =
@@ -101,10 +165,56 @@ pkgs.testers.runNixOSTest {
     machine.fail("/etc/proton-pass-test-check /run/current-system switch")
     machine.succeed("test \"$(cat /etc/proton-pass-test-grants)\" = \"$(printf 'Test\\tService')\"")
     machine.fail("printf '%s\\n' invalid | /etc/proton-pass-test-apply")
-    machine.succeed("runuser -u issuer -- touch /home/issuer/issuer-authenticated")
+    issuer_home = "/var/lib/proton-pass-issuer"
+    session = issuer_home + "/.local/share/proton-pass-nix/issuer"
+    assert "sudo proton-pass-issuer login" in machine.fail("/etc/proton-pass-test-check /run/current-system switch 2>&1")
+    machine.succeed(f"test \"$(stat -c '%a %U' {issuer_home})\" = '700 proton-pass-issuer'")
+    # The helper accepts exactly three subcommands, and only from root.
+    for arguments in ["", "pat list", "info extra", "status", "--help", "'info '"]:
+        machine.fail(f"proton-pass-issuer {arguments}")
+    machine.fail(f"rm -f {issuer_home}/last-call && setpriv --reuid=nobody --regid=nogroup --clear-groups -- $(command -v proton-pass-issuer) info")
+    machine.succeed(f"test ! -e {issuer_home}/last-call")
+    machine.fail("proton-pass-issuer info")
+    # A hostile caller environment and working directory must not reach the
+    # issuer account or move its session. The login keeps the terminal.
+    machine.succeed(
+        "mkdir -p /tmp/hostile && cd /tmp/hostile && "
+        "env HOME=/tmp/hostile PROTON_PASS_SESSION_DIR=/tmp/hostile/session "
+        "PROTON_PASS_KEY_PROVIDER=keyring PROTON_PASS_EXTRA=1 XDG_DATA_HOME=/tmp/hostile 'XDG_ODD-NAME=1' "
+        "NIX_CONFIG='access-tokens = github.com=hostile' TMPDIR=/tmp/hostile 'ODD-NAME=1' "
+        "https_proxy=http://proxy.invalid:3128 LC_TIME=C "
+        "script -qec 'proton-pass-issuer login' /dev/null"
+    )
+    # Only the allowlist, what runuser sets for the account and what the
+    # scripts set themselves may reach the issuer process.
+    names = set(machine.succeed(f"cat {issuer_home}/last-names").split())
+    allowed = {
+        "PATH", "TERM", "LANG", "LOCALE_ARCHIVE", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "_",
+        "PROTON_PASS_KEY_PROVIDER", "PROTON_PASS_SESSION_DIR",
+    }
+    unexpected = {name for name in names if name not in allowed and not name.startswith("LC_")}
+    assert not unexpected, f"unexpected issuer environment: {sorted(unexpected)}"
+    assert {"https_proxy", "LC_TIME"} <= names, sorted(names)
+    machine.succeed(f"test -f {session}/authenticated && test ! -e /tmp/hostile/session")
+    machine.succeed(f"test \"$(stat -c '%U %a' {session}/authenticated)\" = 'proton-pass-issuer 600'")
+    expected = "\n".join([
+        "cwd=/",
+        "user=proton-pass-issuer",
+        "umask=0077",
+        f"HOME={issuer_home}",
+        "PROTON_PASS_KEY_PROVIDER=fs",
+        f"PROTON_PASS_SESSION_DIR={session}",
+    ]) + "\n"
+    assert machine.succeed(f"cat {issuer_home}/last-call") == expected
+    machine.succeed("cd /tmp/hostile && HOME=/tmp/hostile PROTON_PASS_SESSION_DIR=/tmp/hostile/session proton-pass-issuer info")
+    assert machine.succeed(f"cat {issuer_home}/last-call") == expected
     machine.succeed("/etc/proton-pass-test-check /run/current-system switch")
-    machine.succeed("test -f /home/issuer/revoked && test ! -e /home/issuer/issued")
-    machine.succeed("rm /home/issuer/issuer-authenticated")
+    machine.succeed(f"test -f {issuer_home}/revoked && test ! -e {issuer_home}/issued")
+    machine.succeed("proton-pass-issuer logout")
+    machine.fail("proton-pass-issuer info")
     machine.succeed("/etc/proton-pass-test-check /run/current-system switch")
     machine.succeed("test -z \"$(find /dev/shm -maxdepth 1 -name 'proton-pass-*')\"")
     machine.succeed("printf '%s\\n' test-token | proton-pass-render > /run/test.tar")
