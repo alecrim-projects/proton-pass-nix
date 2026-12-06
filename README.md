@@ -20,9 +20,9 @@ so put only public text and `pass://` references in your templates.
 Import the NixOS module in both cases. It declares the files each machine needs
 and the services that consume them.
 
-* To deploy secrets using your _local_ Proton Pass auth: set up the user that'll be used
-as the issuer via `vaultUser` on your config, then run `nixos-rebuild switch`
-as usual. During the gen switch, the hook uses a temporary local personal access token
+* To deploy secrets using your _local_ Proton Pass auth: set up a
+[dedicated account](#deploy-with-a-local-nixos-rebuild-switch) as the issuer via
+`vaultUser` on your config, then run `nixos-rebuild switch` as usual. During the gen switch, the hook uses a temporary local personal access token
 (PAT) that never leaves your machine and then invalidates the token once the missing
 keys that your config requires are installed.
 * To deploy secrets to a remote machine: run the [deployment wrapper](#deploy-with-the-wrapper)
@@ -163,8 +163,9 @@ The helper runs `pass-cli` as the issuer account and accepts only `login`,
 `logout` and `info`, and only from root. It passes on only `PATH`, `TERM`, the
 locale, proxy and TLS certificate variables, takes `HOME` from the account
 database and starts in `/`, so the caller's other variables (including any
-`PROTON_PASS_*` and `XDG_*`) and working directory do not reach the account. The session lives in `~/.local/share/proton-pass-nix/issuer` in the
-account's home, so an existing `vaultUser` keeps its session.
+`PROTON_PASS_*` and `XDG_*`) and working directory do not reach the account.
+The session lives in `~/.local/share/proton-pass-nix/issuer` in the account's
+home, so an existing `vaultUser` keeps its session.
 
 If the configuration needs a secret set that has yet to be installed, the
 hook issues a temporary viewer PAT,
@@ -334,6 +335,23 @@ needed during initrd require a separate provisioning path.
 See the [Proton Pass token commands](https://protonpass.github.io/pass-cli/commands/personal-access-token/)
 and [secret reference syntax](https://protonpass.github.io/pass-cli/commands/contents/secret-references/).
 
+## Updating from an earlier revision
+
+Revisions that include `proton-pass-prune` differ from earlier ones in ways
+that need action on your side:
+
+- Every host's set ID changes, so the first switch after the update installs
+  the secrets again. That switch needs Proton Pass and cannot run offline.
+- A file whose value spans lines, such as a private key, fails to render until
+  you set `files.<name>.multiline = true`.
+- `rotate` restarts services through the bundle's
+  `proton-pass-restart-pending`. A sudo rule that allowed the SSH account to
+  run `systemctl try-restart` must allow that store path instead.
+- `--token-file` refuses a file that other users can access or its group can
+  write.
+- The old sets stay on disk. Once no generation uses them, remove them with
+  `sudo proton-pass-prune`.
+
 ## Security
 
 This section says who can read what, so you can decide whether the tool fits
@@ -398,9 +416,10 @@ trust with every item your Proton account can grant.
 Anyone who can edit a referenced item controls bytes in the rendered file.
 In an `EnvironmentFile`, a value containing a line break would add settings of
 the editor's choosing. Unless you set `files.<name>.multiline = true`, the
-renderer rejects a file whose value adds a line break or contains a carriage
-return. That stops added lines only. A single-line value can still change
-later settings: systemd joins the next line onto a value that ends in a
+renderer rejects a file whose value contains LF or CR. That stops added lines
+only, and only in formats that end lines with those two characters: YAML, for
+one, also breaks lines on U+2028. A single-line value can still change later
+settings: systemd joins the next line onto a value that ends in a
 backslash, and an unbalanced quote swallows the lines that follow it. Use one
 value per file, consumed through `LoadCredential`, so no file format is
 involved and the service receives the value as a whole.
@@ -419,8 +438,10 @@ template.
 
 Each set of rendered files stays on disk as plaintext, with the owner, group
 and mode it was installed with, until `proton-pass-prune` removes it. Pruning
-is manual. It keeps every set that a retained generation still references and
-every set published in the last 24 hours. Removing a group's access in Nix
+is manual. It keeps every set published in the last 24 hours and every set
+that a generation in the system profile still references;
+[Deploy with the wrapper](#deploy-with-the-wrapper) lists the generations it
+reads and the ones it cannot see. Removing a group's access in Nix
 therefore does not remove its access to the old set, and pruning alone does
 not either while the previous generation still references that set. To
 withdraw access, delete the generations that reference the old set and then
