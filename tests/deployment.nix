@@ -381,6 +381,9 @@ pkgs.testers.runNixOSTest {
     machine.shutdown()
     ${pkgs.lib.optionalString container ''
       # The nixpkgs container driver keeps the stopped container's leader PID.
+      # Fail here, not at the job timeout, if a nixpkgs update renames these.
+      assert "get_systemd_process" in vars(machine)
+      assert {"_notify_ready", "_notify_leader_pid"} <= vars(machine).keys()
       vars(machine).pop("get_systemd_process", None)
       setattr(machine, "_notify_ready", False)
       setattr(machine, "_notify_leader_pid", None)
