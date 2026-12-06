@@ -39,9 +39,34 @@ to your flake and include `inputs.proton-pass-nix.nixosModules.default` in the
 host's NixOS modules. For local development, use a `path:` input pointing to
 your checkout.
 
-As an example, to migrate a Cachix token to a pass-backed secret,
-import this host module after adding its token to Proton Pass and
-use its pass identifier:
+Prefer one value per file, read by the service through systemd's
+`LoadCredential`. The file then holds nothing but the field value, so no
+character in it can change how the rest of the file is read. The source stays
+owned by root, and the service reads its copy from `$CREDENTIALS_DIRECTORY`:
+
+```nix
+{ config, ... }:
+{
+  services.proton-pass-secrets = {
+    enable = true;
+    # vault: production, item name: database, field: password
+    files.db-password = {
+      template = "{{ pass://production/database/password }}";
+      services = [ "my-app" ];
+    };
+  };
+
+  systemd.services.my-app.serviceConfig.LoadCredential =
+    "db-password:${config.services.proton-pass-secrets.files.db-password.path}";
+}
+```
+
+When a service only reads its settings from the environment, an
+`EnvironmentFile` is the second choice. Put the secret assignment last: in
+systemd's format a value ending in a backslash or holding an unbalanced quote
+joins or swallows the line after it. For example, to migrate a Cachix token to
+a pass-backed secret, import this host module after adding its token to Proton
+Pass and use its pass identifier:
 
 ```nix
 { config, lib, ... }:
@@ -65,10 +90,26 @@ use its pass identifier:
 }
 ```
 
-Proton Pass inserts field values verbatim, so ensure the value fits the output format.
-For a service that accepts systemd credentials, point its `LoadCredential` at the
-rendered path. For an application that opens the file itself, set its required
-owner, group and mode explicitly.
+Proton Pass inserts field values verbatim, so anyone who can edit a referenced
+item controls those bytes in the rendered file. By default the module stops a
+value from adding LF or CR line breaks, the line ends systemd recognises:
+evaluation fails if a template contains a carriage return or a
+`{{ pass://… }}` placeholder that spans lines, and rendering fails, naming the
+file, if a value contains LF or CR. Nothing is installed when that happens.
+Other separators a consumer's format may recognise are not checked. For
+example, PyYAML also breaks lines on U+0085 and U+2028, so a value containing
+U+2028 followed by `admin: true` adds a key to a YAML file. Set
+`files.<name>.multiline = true` only for a file whose values are meant to span
+lines, such as a private key, and keep such a file to one value.
+
+The check does not validate a value against the consumer's format. Quotes,
+escapes, line continuations and comment characters reach the file unchanged,
+so a single-line value can still alter or hide later settings in an
+`EnvironmentFile` or a configuration file. This is why one value per file
+through `LoadCredential` is the recommended form.
+
+For an application that opens the file itself, set its required owner, group
+and mode explicitly.
 
 List every systemd service that consumes the file in `services`, using names
 without the `.service` suffix. The module uses this list to order service

@@ -39,7 +39,7 @@ assert lib.assertMsg (!hasIssuerHelper plainHost)
 pkgs.testers.runNixOSTest {
   name = "proton-pass-deployment";
 
-  ${if container then "containers" else "nodes"}.machine = { config, pkgs, ... }:
+  ${if container then "containers" else "nodes"}.machine = { config, extendModules, lib, pkgs, ... }:
     let
       mockCli = pkgs.writeShellApplication {
         name = "pass-cli";
@@ -98,24 +98,52 @@ pkgs.testers.runNixOSTest {
                 touch -- "$PROTON_PASS_SESSION_DIR/authenticated"
                 exit 0
               fi
-              [[ "$#" == 1 && "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" =~ ^(test-token|rotated-token|reject-injection|pst_fixture::key)$ ]]
+              [[ "$#" == 1 && "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" =~ ^(test-token|rotated-token|lf-token|cr-token|reject-injection|pst_fixture::key)$ ]]
               printf '%s\n' "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" > "$PROTON_PASS_SESSION_DIR"
               ;;
             inject)
               [[ "$#" == 7 && "$2" == --in-file && "$4" == --out-file && "$6" == --file-mode ]]
               [[ "$7" == 0600 && -z "${"$"}{PROTON_PASS_PERSONAL_ACCESS_TOKEN:-}" ]]
-              [[ "$(cat "$3")" == '{{ pass://Test/Service/password }}' ]]
               case "$(cat "$PROTON_PASS_SESSION_DIR")" in
-                test-token|pst_fixture::key) printf '%s\n' example > "$5" ;;
-                rotated-token) printf '%s\n' updated > "$5" ;;
+                test-token|pst_fixture::key) value=example ;;
+                rotated-token) value=updated ;;
+                lf-token) value=$'example\nINJECTED=1' ;;
+                cr-token) value=$'example\rINJECTED=1' ;;
                 *) exit 1 ;;
               esac
+              # Like pass-cli inject, keep every byte outside the placeholder.
+              template=""
+              IFS= read -r -d "" template < "$3" || true
+              [[ "$template" == *'{{ pass://Test/Service/password }}'* ]]
+              printf '%s' "${"$"}{template//'{{ pass://Test/Service/password }}'/"$value"}" > "$5"
               ;;
             *) exit 1 ;;
           esac
         '';
       };
       secret = config.services.proton-pass-secrets.files.password;
+      variant = module: (extendModules { modules = [ module ]; }).config;
+      multilineSystem = variant {
+        services.proton-pass-secrets.files = {
+          password.multiline = true;
+          env.multiline = true;
+        };
+      };
+      withTemplate = multiline: template: variant {
+        services.proton-pass-secrets.files.password = {
+          template = lib.mkForce template;
+          inherit multiline;
+        };
+      };
+      failures = system: lib.filter (lib.hasInfix "files.password")
+        (map (check: check.message) (lib.filter (check: !check.assertion) system.assertions));
+      renders = system: (builtins.tryEval system.system.build.protonPassRender.drvPath).success;
+      rejected = template:
+        let system = withTemplate false template;
+        in lib.any (lib.hasInfix "files.password.multiline = true") (failures system) && !renders system;
+      accepted = multiline: template:
+        let system = withTemplate multiline template;
+        in failures system == [ ] && renders system;
     in {
       imports = [ ../module.nix ];
       services.proton-pass-secrets = {
@@ -126,6 +154,7 @@ pkgs.testers.runNixOSTest {
           template = "{{ pass://Test/Service/password }}";
           services = [ "consumer" "idle-consumer" ];
         };
+        files.env.template = "# comment\nTOKEN={{ pass://Test/Service/password }}\n";
       };
 
       users.users.proton-pass-issuer = {
@@ -136,6 +165,22 @@ pkgs.testers.runNixOSTest {
       };
       users.groups.proton-pass-issuer = { };
       environment.etc."proton-pass-test-path".text = secret.path;
+      environment.etc."proton-pass-test-env-path".text =
+        config.services.proton-pass-secrets.files.env.path;
+      environment.etc."proton-pass-test-multiline-path".text =
+        multilineSystem.services.proton-pass-secrets.files.password.path;
+      environment.etc."proton-pass-test-multiline-render".source =
+        "${multilineSystem.system.build.protonPassRender}/bin/proton-pass-render";
+      # Templates whose placeholders could hide a line break fail evaluation.
+      environment.etc."proton-pass-test-templates".text =
+        assert rejected "{{\n pass://Test/Service/password }}";
+        assert rejected "{{ pass://Test/Service/\npassword }}";
+        assert rejected "{{ pass://Test/Service/password {{\n}}";
+        assert rejected "A=1\r\nB={{ pass://Test/Service/password }}";
+        assert accepted true "{{\n pass://Test/Service/password }}";
+        assert accepted true "A=1\r\nB={{ pass://Test/Service/password }}";
+        assert accepted false "{{ not a reference\n}}\nB={{ pass://Test/Service/password }}\n";
+        "checked";
       environment.etc."proton-pass-test-check".source = config.system.preSwitchChecksScript;
       environment.etc."proton-pass-test-apply".source =
         "${config.system.build.protonPassSecrets}/apply/bin/proton-pass-apply";
@@ -237,6 +282,24 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl try-restart -- consumer.service idle-consumer.service")
     assert machine.succeed("systemctl show -p InvocationID --value consumer") != invocation
     machine.fail("systemctl is-active --quiet idle-consumer.service")
+    machine.succeed("printf '# comment\\nTOKEN=updated\\n' | cmp - \"$(cat /etc/proton-pass-test-env-path)\"")
+    # A value with a line break cannot add lines unless the file allows it.
+    current = machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"")
+    for token, separator in [("lf-token", "\\n"), ("cr-token", "\\r")]:
+        error = machine.fail(f"printf '%s\\n' {token} | /etc/proton-pass-test-apply 2>&1 >/dev/null")
+        assert "files.env.multiline = true" in error, error
+        assert "INJECTED" not in error, error
+        machine.fail(f"printf '%s\\n' {token} | proton-pass-render > /run/rejected.tar")
+        machine.succeed("test ! -s /run/rejected.tar")
+        assert machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"") == current
+        machine.succeed("printf updated | cmp - \"$(cat /etc/proton-pass-test-path)\"")
+        machine.succeed(f"printf '%s\\n' {token} | /etc/proton-pass-test-multiline-render > /run/multiline.tar")
+        machine.succeed(f"printf 'example{separator}INJECTED=1' > /run/expected")
+        machine.succeed("tar -xOf /run/multiline.tar password | cmp - /run/expected")
+        machine.succeed(f"printf '# comment\\nTOKEN=example{separator}INJECTED=1\\n' > /run/expected")
+        machine.succeed("tar -xOf /run/multiline.tar env | cmp - /run/expected")
+    machine.succeed("test -z \"$(find /dev/shm -maxdepth 1 -name 'proton-pass-*')\"")
+    assert machine.succeed("cat /etc/proton-pass-test-multiline-path") != machine.succeed("cat /etc/proton-pass-test-path")
     boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id")
     machine.shutdown()
     ${pkgs.lib.optionalString container ''

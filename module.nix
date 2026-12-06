@@ -7,9 +7,31 @@ let
   validName = name: builtins.match "[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}" name != null;
   files = lib.filterAttrs (name: _: validName name) cfg.files;
 
-  setId = builtins.hashString "sha256" (builtins.toJSON (lib.mapAttrs (_: file: {
-    inherit (file) template owner group mode;
-  }) files));
+  # Raise the format to render every existing set again under new checks.
+  setId = builtins.hashString "sha256" (builtins.toJSON {
+    format = 2;
+    files = lib.mapAttrs (_: file: {
+      inherit (file) template owner group mode multiline;
+    }) files;
+  });
+
+  # pass-cli inject matches `{{\s*pass://[^}]+\s*}}`, which can span lines. A
+  # placeholder that swallows a template LF could hide an LF in its value from
+  # the renderer's count, so each span from `{{` to the next `}}` that names a
+  # reference must stay on one line.
+  lineBreakProblem = name: file:
+    let
+      option = "services.proton-pass-secrets.files.${name}";
+      parts = lib.splitString "{{" file.template;
+      spans = lib.genList (i: builtins.head (lib.splitString "}}"
+        (lib.concatStringsSep "{{" (lib.drop (i + 1) parts)))) (builtins.length parts - 1);
+    in
+    if file.multiline then null
+    else if lib.hasInfix "\r" file.template then
+      "${option}.template contains a carriage return. Remove it, or set ${option}.multiline = true if the file is meant to hold multi-line values."
+    else if lib.any (span: lib.hasInfix "\n" span && lib.hasInfix "pass://" span) spans then
+      "${option}.template has a {{ pass://... }} placeholder that spans lines. Put each placeholder on a single line, or set ${option}.multiline = true if the file is meant to hold multi-line values."
+    else null;
   secretSet = "${base}/sets/${setId}";
   manifest = pkgs.writeText "proton-pass-manifest" setId;
 
@@ -38,12 +60,24 @@ let
       fi
       unset token
       ${lib.concatStringsSep "\n" (mapAttrsToList (name: file:
-        let template = pkgs.writeText "proton-pass-template-${name}" file.template;
-        in ''
+        let
+          template = pkgs.writeText "proton-pass-template-${name}" file.template;
+          problem = lineBreakProblem name file;
+          lineFeeds = builtins.length (lib.splitString "\n" file.template) - 1;
+        in lib.throwIf (problem != null) problem ''
           if ! ${cfg.package}/bin/pass-cli inject --in-file ${escapeShellArg (toString template)} --out-file "$work/files/"${escapeShellArg name} --file-mode 0600 </dev/null >/dev/null 2>&1; then
             echo ${escapeShellArg "Proton Pass rendering failed for ${name}"} >&2
             exit 1
           fi
+          ${lib.optionalString (!file.multiline) ''
+            # The template has no CR and no placeholder spanning lines, so any
+            # extra LF or any CR came from a vault value.
+            breaks="$(tr -cd '\n\r' < "$work/files/"${escapeShellArg name} | wc -c)"
+            if [[ "$breaks" != ${toString lineFeeds} ]]; then
+              echo ${escapeShellArg "A Proton Pass value rendered into ${name} contains a line break (LF or CR). Remove it from the vault item, or set services.proton-pass-secrets.files.${name}.multiline = true if the value is meant to span lines."} >&2
+              exit 1
+            fi
+          ''}
         '') files)}
       tar -C "$work/files" -cf - -- ${lib.escapeShellArgs (builtins.attrNames files)}
     '';
@@ -275,6 +309,19 @@ in {
             default = "0400";
             description = "Permissions of the installed file.";
           };
+          multiline = mkOption {
+            type = types.bool;
+            default = false;
+            description = ''
+              Whether Proton Pass values may contain LF or CR. When false,
+              evaluation rejects a template containing a carriage return or a
+              placeholder that spans lines, and rendering fails if a value
+              contains LF or CR. Other line separators a consumer's format may
+              recognise, such as U+2028 in YAML, are not checked, nor is the
+              value checked against the format's quoting or escapes. Enable it
+              for values meant to span lines, such as private keys.
+            '';
+          };
           services = mkOption {
             type = types.listOf (types.strMatching "[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*");
             default = [ ];
@@ -315,7 +362,10 @@ in {
     } {
       assertion = cfg.vaultUser == null || options.system ? preSwitchChecks;
       message = "services.proton-pass-secrets.vaultUser requires NixOS system.preSwitchChecks support.";
-    }];
+    }] ++ mapAttrsToList (name: file: {
+      assertion = lineBreakProblem name file == null;
+      message = toString (lineBreakProblem name file);
+    }) files;
     system.build.protonPassRender = render;
     system.build.protonPassInstall = install;
     system.build.protonPassSecrets = pkgs.linkFarm "proton-pass-secrets" [

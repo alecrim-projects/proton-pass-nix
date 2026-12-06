@@ -22,10 +22,19 @@ set_path="$(cat "$bundle/installed-path")"
 assert_secret() {
   local path="$set_path/demo"
   test "$(sudo -n stat -c '%a %U:%G' "$path")" = '400 root:root'
-  sudo -n cat "$path" | cmp -s - <(printf '%s' 'proton-pass-nix-ci-fixture-v1')
+  if ! sudo -n cat "$path" | cmp -s - <(printf '%s' 'proton-pass-nix-ci-fixture-v1'); then
+    echo "The rendered file is not exactly the fixture value with no final newline." >&2
+    exit 1
+  fi
 }
 
-printf '%s\n' "$token" | sudo -n "$apply"
+# The template has no final newline and the fixture value has no line break.
+# The module's line-break guard counts on pass-cli inject keeping every byte
+# outside the placeholder, so a rejection here means that assumption broke.
+if ! printf '%s\n' "$token" | sudo -n "$apply"; then
+  echo "The first deployment failed. If the renderer reported a line break, pass-cli inject changed bytes outside the placeholder and the multiline guard in module.nix needs revisiting." >&2
+  exit 1
+fi
 assert_secret
 before="$(readlink "$set_path")"
 
