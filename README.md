@@ -323,8 +323,17 @@ expiry.
 
 CI runs in `alecrim-projects/proton-pass-nix` on every pull request targeting
 the repository, including PRs from forks. The `deployment` job runs the
-wrapper tests and the NixOS VM test without Proton credentials on a
-GitHub-hosted runner. PR workflows in forks of this repository skip these jobs.
+wrapper and runner entrypoint tests and the NixOS integration test without
+Proton credentials on GitHub-hosted runners, once per architecture:
+`deployment (ubuntu-latest)` runs the VM test on x86-64, and
+`deployment (ubuntu-24.04-arm)` runs the container test on ARM64, because
+hosted ARM64 runners have no KVM. Both build against the nixpkgs revision
+pinned in [`tests/nixpkgs.nix`](tests/nixpkgs.nix). The `runner-image` job
+builds and smoke-tests the runner container on both architectures. PR
+workflows in forks of this repository skip these jobs.
+
+Workflows reference third-party actions by commit and the runner image pins
+its base images by digest. Dependabot proposes updates weekly.
 
 After PR CI finishes, a workflow from the default branch requests approval to
 run the live vault tests against that exact PR commit. The approved job runs
@@ -340,12 +349,18 @@ permissions. A separate job publishes `proton-pass/live-pr` on the PR commit.
    Review the exact PR commit and the code it runs before approving a job.
 2. In that environment, set `PROTON_PASS_TEST_PAT` to a viewer PAT scoped to
    the `demo-item` login in the `nix-ci` vault. Set the password to the public
-   fixture value `proton-pass-nix-ci-fixture-v1`. For push and manual live
+   fixture value `proton-pass-nix-ci-fixture-v1`. Keep nothing else in that
+   item: an approved PR job, including one from a fork, receives this PAT and
+   can read every field of the item. The job can also copy the PAT and keep
+   using it after it ends, until the PAT expires or is revoked. Give the PAT a
+   short expiry, and revoke and reissue it after approving a run of code you
+   did not review in full. For push and manual live
    runs on the default branch, also keep the test PAT in the separate
    `proton-pass-demo` environment and restrict it to the default branch.
 3. Once these workflows are on the default branch and have reported a PR
    result, enable **Require status checks to pass** in the default branch's
-   ruleset. Require `deployment` and `proton-pass/live-pr` with GitHub
+   ruleset. Require `deployment (ubuntu-latest)`,
+   `deployment (ubuntu-24.04-arm)` and `proton-pass/live-pr` with GitHub
    Actions as the source. Waiting for live test approval leaves the status
    pending and blocks merge.
 
