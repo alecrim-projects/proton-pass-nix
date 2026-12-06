@@ -245,9 +245,43 @@ use `deploy switch` whenever the matching set is missing.
 
 Each distinct secret configuration gets its own directory. A new
 configuration does not overwrite files referenced by the running system.
-Older sets remain on disk for rollback. Stock `nixos-rebuild` can still
-record a generation in the system profile before this check runs. A failed
-check stops the bootloader update and service activation.
+Older sets remain on disk for rollback, including offline rollback, until you
+prune them. Stock `nixos-rebuild` can still record a generation in the system
+profile before this check runs. A failed check stops the bootloader update and
+service activation.
+
+Nothing removes old sets automatically. Run `sudo proton-pass-prune --dry-run`
+on the host to see what would go, then `sudo proton-pass-prune` to remove it.
+The command is on `PATH` whenever the module is enabled. Each generation
+records its set ID in its system closure; for generations built before that,
+the command reads the set path from the generation's
+`proton-pass-secret-*.service` units. It keeps every set that one of these
+generations or their specialisations uses:
+
+- `/run/current-system` and `/run/booted-system`
+- `/nix/var/nix/profiles/system` and every `system-*-link` beside it
+- every entry under `/nix/var/nix/profiles/system-profiles/`
+
+It also keeps any set published in the last 24 hours, even when no generation
+uses it, because a deployment may not have activated it yet. Such a set stays
+until that window has passed. The command prints why it keeps each set. It removes
+the remaining sets and installer directories that no set uses and that are
+older than 24 hours. If it cannot read one of those generations, it stops and
+removes nothing. Generations kept anywhere else, such as a custom profile
+path or a boot entry with no matching profile generation, are not seen, so
+the command can remove a set that only such a generation uses. Delete old
+generations first (for example with `nix-collect-garbage --delete-older-than`)
+to let their sets go.
+
+Do not run the command while a rebuild, rollback or other change to the system
+profile is in progress. It shares a lock with this module's installer and
+pre-switch check, but not with the tools that write profile generations.
+
+A kept set keeps the owner, group and mode it was installed with. Changing a
+file's `group` or `mode` in Nix creates a new set but does not narrow access
+to the old one while a generation still uses it. To withdraw access, delete
+the generations that use the old set and prune, or rotate the credential
+itself in Proton Pass.
 
 For new service accounts, use root-owned files and systemd `LoadCredential`.
 Custom owners and groups specified by name must exist before installation.

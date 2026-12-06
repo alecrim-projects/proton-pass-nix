@@ -103,10 +103,11 @@ let
       work="$(mktemp -d ${base}/.deploy.XXXXXXXX)"
       mkdir "$work/files"
       touch "$work/affected"
-      published=0
+      # Decide from the published link itself, so an exit at any point
+      # neither deletes the directory it points at nor leaks one it does not.
       cleanup() {
         rm -f -- "$work/archive" "$work/current" "$work/affected"
-        if [[ "$published" == 0 ]]; then
+        if [[ "$(readlink ${secretSet} || true)" != "$work/files" ]]; then
           rm -rf -- "$work"
         fi
       }
@@ -151,7 +152,6 @@ let
         sync -- ${base}
       fi
       mv -fT -- "$work/current" ${secretSet}
-      published=1
       if [[ "$previous" =~ ^${base}/\.deploy\.[a-zA-Z0-9]{8}/files$ ]]; then
         rm -rf -- "${"$"}{previous%/files}"
       fi
@@ -212,6 +212,214 @@ let
       sync -- ${base}
       printf 'Could not restart these services, which may still use the previous secrets: %s\n' "${"$"}{remaining[*]}" >&2
       exit 1
+    '';
+  };
+
+  # Each system generation records the set it uses in this file of its
+  # toplevel. It is empty when the generation declares no secret files.
+  setIdFile = "proton-pass-set-id";
+
+  prune = pkgs.writeShellApplication {
+    name = "proton-pass-prune";
+    runtimeInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.util-linux ];
+    text = ''
+      dry_run=0
+      if [[ $# == 1 && "$1" == --dry-run ]]; then
+        dry_run=1
+      elif [[ $# != 0 ]]; then
+        echo "Usage: proton-pass-prune [--dry-run]" >&2
+        exit 2
+      fi
+      if [[ "$(id -u)" != 0 ]]; then
+        echo "proton-pass-prune must run as root" >&2
+        exit 1
+      fi
+      if [[ ! -d ${base}/sets ]]; then
+        echo "No Proton Pass secret sets are installed"
+        exit 0
+      fi
+      shopt -s nullglob
+      # Hold the installer's lock, so no set is published during the run.
+      exec 9>${base}/.lock
+      flock 9
+      real_base="$(realpath -e -- ${base})"
+      horizon=$(( $(date +%s) - 86400 ))
+
+      abort() {
+        echo "proton-pass-prune: $1. Nothing was removed." >&2
+        exit 1
+      }
+      exists() {
+        [[ -e "$1" || -L "$1" ]]
+      }
+      listable() {
+        [[ -d "$1" ]] && ls -A -- "$1" > /dev/null
+      }
+      # Sets $age to the modification time of $1 itself, never its target.
+      mtime() {
+        age="$(stat -c %Y -- "$1")" || abort "cannot read the age of $1"
+        [[ "$age" =~ ^[0-9]+$ ]] || abort "cannot read the age of $1"
+      }
+      if [[ "$dry_run" == 1 ]]; then
+        verb="would remove"
+      else
+        verb="remove"
+      fi
+
+      # Set ID -> the generations that use it.
+      declare -A used_by=()
+      use() {
+        used_by[$1]="''${used_by[$1]:+''${used_by[$1]}, }$2"
+      }
+
+      # Read the set one generation uses. Any doubt aborts the whole run.
+      read_generation() {
+        local label="$1" toplevel="$2" content unit found
+        if exists "$toplevel/${setIdFile}"; then
+          content="$(cat -- "$toplevel/${setIdFile}")" || abort "cannot read the set ID of $label"
+          if [[ -n "$content" ]]; then
+            [[ "$content" =~ ^[0-9a-f]{64}$ ]] || abort "$label records an invalid set ID"
+            use "$content" "$label"
+          fi
+        elif listable "$toplevel/etc/systemd/system"; then
+          # A generation built before set IDs were recorded.
+          for unit in "$toplevel"/etc/systemd/system/proton-pass-secret-*.service; do
+            found="$(grep -ohE '${base}/sets/[0-9a-f]{64}' -- "$unit" || [[ $? == 1 ]])" \
+              || abort "cannot read $unit of $label"
+            while IFS= read -r content; do
+              if [[ -n "$content" ]]; then
+                use "''${content##*/}" "$label"
+              fi
+            done <<< "$found"
+          done
+        else
+          abort "$label has neither a set ID file nor a readable unit directory"
+        fi
+      }
+
+      read_root() {
+        local root="$1" toplevel name specialisation
+        if ! exists "$root"; then
+          return 0
+        fi
+        toplevel="$(readlink -e -- "$root")" || abort "cannot resolve generation $root"
+        [[ -d "$toplevel" ]] || abort "generation $root is not a directory"
+        read_generation "$root" "$toplevel"
+        if exists "$toplevel/specialisation"; then
+          listable "$toplevel/specialisation" || abort "cannot list the specialisations of $root"
+          for name in "$toplevel"/specialisation/*; do
+            specialisation="$(readlink -e -- "$name")" && [[ -d "$specialisation" ]] \
+              || abort "cannot resolve specialisation ''${name##*/} of $root"
+            read_generation "$root specialisation ''${name##*/}" "$specialisation"
+          done
+        fi
+      }
+
+      roots=(
+        /run/current-system
+        /run/booted-system
+        /nix/var/nix/profiles/system
+        /nix/var/nix/profiles/system-*-link
+      )
+      if exists /nix/var/nix/profiles/system-profiles; then
+        listable /nix/var/nix/profiles/system-profiles \
+          || abort "cannot list /nix/var/nix/profiles/system-profiles"
+        roots+=(/nix/var/nix/profiles/system-profiles/*)
+      fi
+      for root in "''${roots[@]}"; do
+        read_root "$root"
+      done
+
+      # Decide everything before removing anything.
+      removals=()
+      declare -A linked=() kept_dir=()
+      contained() {
+        [[ "''${1##*/}" =~ ^\.deploy\.[a-zA-Z0-9]{8}$ && -d "$1" && ! -L "$1" ]] \
+          && [[ "$(realpath -e -- "$1")" == "$real_base/''${1##*/}" ]]
+      }
+
+      sets=(${base}/sets/* ${base}/sets/.[!.]*)
+      declare -A candidate=()
+      for link in "''${sets[@]}"; do
+        id="''${link##*/}"
+        # The installer directory this entry leads into, if any.
+        dir=""
+        if [[ -L "$link" ]]; then
+          resolved="$(readlink -m -- "$link")"
+          for prefix in ${base} "$real_base"; do
+            if [[ "$resolved" =~ ^"$prefix"/(\.deploy\.[^/]+) ]]; then
+              dir=${base}/''${BASH_REMATCH[1]}
+            fi
+          done
+        fi
+        target=""
+        if [[ -L "$link" && "$(readlink -- "$link")" =~ ^(${base}/\.deploy\.[a-zA-Z0-9]{8})/files$ ]]; then
+          target="''${BASH_REMATCH[1]}"
+          linked[$target]=1
+        fi
+        if [[ -n "$dir" ]]; then
+          linked[$dir]=1
+        fi
+        mtime "$link"
+        reason=""
+        if [[ ! -L "$link" || ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+          reason="not a set link written by proton-pass-install"
+        elif [[ -n "''${used_by[$id]:-}" ]]; then
+          reason="used by ''${used_by[$id]}"
+        elif (( age > horizon )); then
+          reason="published less than 24 hours ago, so a deployment may still activate it"
+        elif [[ -z "$target" ]]; then
+          reason="its target is not a directory written by proton-pass-install"
+        fi
+        if [[ -n "$reason" ]]; then
+          echo "keep $id: $reason"
+          for keep in "$dir" "$target"; do
+            if [[ -n "$keep" ]]; then
+              kept_dir[$keep]=1
+            fi
+          done
+        else
+          candidate[$id]="$target"
+        fi
+      done
+
+      for id in "''${!candidate[@]}"; do
+        dir="''${candidate[$id]}"
+        if [[ -n "''${kept_dir[$dir]:-}" ]]; then
+          echo "keep $id: $dir also backs a set that is kept"
+        elif ! exists "$dir"; then
+          echo "$verb $id: no generation uses it, and its directory is already gone"
+          removals+=(${base}/sets/"$id")
+        elif ! contained "$dir"; then
+          echo "keep $id: $dir is not a directory written by proton-pass-install"
+        else
+          echo "$verb $id: no generation uses it ($dir)"
+          removals+=(${base}/sets/"$id" "$dir")
+        fi
+      done
+
+      for dir in ${base}/.deploy.*; do
+        if [[ -n "''${linked[$dir]:-}" ]]; then
+          continue
+        elif ! contained "$dir"; then
+          echo "keep $dir: not a directory written by proton-pass-install"
+          continue
+        fi
+        mtime "$dir"
+        if (( age > horizon )); then
+          echo "keep $dir: no set uses it, but it changed less than 24 hours ago"
+        else
+          echo "$verb $dir: no set uses it"
+          removals+=("$dir")
+        fi
+      done
+
+      if [[ "$dry_run" == 1 ]]; then
+        echo "Dry run: nothing was removed"
+      elif (( ''${#removals[@]} > 0 )); then
+        rm -rf -- "''${removals[@]}"
+        echo "Removed ''${#removals[@]} paths"
+      fi
     '';
   };
 
@@ -415,15 +623,23 @@ in {
   ];
 
   config = lib.mkMerge [
-    (mkIf cfg.enable {
+    (mkIf cfg.enable ({
       warnings = lib.optionals (cfg.vaultUser != null) (
         lib.optional (cfg.vaultUser == "root")
           "services.proton-pass-secrets.vaultUser is root, so the Proton Pass session is open to everything that runs as root. Use a dedicated system account as described in the proton-pass-nix README."
         ++ lib.optional (config.users.users.${cfg.vaultUser}.isNormalUser or false)
           "services.proton-pass-secrets.vaultUser names the normal user ${cfg.vaultUser}, so every program that user runs can take over the Proton Pass session. Use a dedicated system account as described in the proton-pass-nix README."
       );
-      environment.systemPackages = lib.optional (cfg.vaultUser != null) issuerHelper;
-    })
+      environment.systemPackages = [ prune ] ++ lib.optional (cfg.vaultUser != null) issuerHelper;
+    } // (let
+      recordSetId = if cfg.files == { }
+        then '': > "$out/${setIdFile}"''
+        else ''echo ${setId} > "$out/${setIdFile}"'';
+    in if options.system ? systemBuilderCommands then {
+      system.systemBuilderCommands = recordSetId;
+    } else lib.optionalAttrs (options.system ? extraSystemBuilderCmds) {
+      system.extraSystemBuilderCmds = recordSetId;
+    })))
     (mkIf (cfg.enable && cfg.files != { }) (lib.mkMerge [ {
     assertions = [{
       assertion = builtins.attrNames files == builtins.attrNames cfg.files;
@@ -453,8 +669,15 @@ in {
     systemd.services = builtins.listToAttrs (mapAttrsToList provider files);
     environment.systemPackages = [ restartPending ];
   } (lib.optionalAttrs (options.system ? preSwitchChecks) {
+    # proton-pass-prune deletes sets while it holds the installer's lock, so
+    # check for an installed set under that lock too. nixos-rebuild records
+    # the new generation before this check runs: either prune starts later
+    # and sees that generation, or it finishes first and this check finds the
+    # set missing. The lock is released before the installer takes it.
     system.preSwitchChecks.proton-pass-secrets = ''
-      if [[ "$2" == switch || "$2" == boot ]] && ! ( ${installed} ); then
+      if [[ "$2" == switch || "$2" == boot ]] && ! {
+        [[ -d ${base} ]] && { ${pkgs.util-linux}/bin/flock 9 && ( ${installed} ); } 9>${base}/.lock
+      }; then
         ${if cfg.vaultUser == null then ''
           echo "Install this generation's Proton Pass secrets with proton-pass-deploy switch before switching" >&2
           exit 1

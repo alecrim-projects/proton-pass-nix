@@ -144,8 +144,17 @@ pkgs.testers.runNixOSTest {
       accepted = multiline: template:
         let system = withTemplate multiline template;
         in failures system == [ ] && renders system;
+      # Another system generation whose secret set differs from this one's.
+      second = extendModules {
+        modules = [{
+          proton-pass-test.second = true;
+          services.proton-pass-secrets.files.password.mode = "0440";
+        }];
+      };
     in {
-      imports = [ ../module.nix ];
+      imports = [ ../module.nix {
+        options.proton-pass-test.second = lib.mkEnableOption "the second generation";
+      } ];
       services.proton-pass-secrets = {
         enable = true;
         package = mockCli;
@@ -188,9 +197,16 @@ pkgs.testers.runNixOSTest {
         "${config.system.build.protonPassSecrets}/restart/bin/proton-pass-restart-pending";
       environment.etc."proton-pass-test-grants".source =
         "${config.system.build.protonPassSecrets}/grants";
+      environment.etc."proton-pass-test-second" = lib.mkIf (!config.proton-pass-test.second) {
+        source = second.config.system.build.toplevel;
+      };
+      environment.etc."proton-pass-test-second-apply" = lib.mkIf (!config.proton-pass-test.second) {
+        source = "${second.config.system.build.protonPassSecrets}/apply/bin/proton-pass-apply";
+      };
       environment.systemPackages = [
         config.system.build.protonPassRender
         config.system.build.protonPassInstall
+        pkgs.strace
       ];
       systemd.services.idle-consumer.serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
       systemd.services.failed-consumer.serviceConfig = {
@@ -220,7 +236,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed("/etc/proton-pass-test-check /run/current-system test")
     machine.fail("/etc/proton-pass-test-check /run/current-system switch")
     machine.succeed("test \"$(cat /etc/proton-pass-test-grants)\" = \"$(printf 'Test\\tService')\"")
+    deploys = "{ find /var/lib/proton-pass-secrets -maxdepth 1 -name '.deploy.*' 2>/dev/null || true; } | sort"
     machine.fail("printf '%s\\n' invalid | /etc/proton-pass-test-apply")
+    assert machine.succeed(deploys) == ""
     issuer_home = "/var/lib/proton-pass-issuer"
     session = issuer_home + "/.local/share/proton-pass-nix/issuer"
     assert "sudo proton-pass-issuer login" in machine.fail("/etc/proton-pass-test-check /run/current-system switch 2>&1")
@@ -281,7 +299,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test ! -s /run/rejected.tar")
     machine.fail("printf '%s\\n' reject-injection | proton-pass-render > /run/rejected.tar")
     machine.succeed("test ! -s /run/rejected.tar")
+    leftover = machine.succeed(deploys)
     machine.fail("head -c 1024 /run/test.tar | proton-pass-install")
+    assert machine.succeed(deploys) == leftover
     assert machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"") == before
     machine.succeed("proton-pass-install < /run/test.tar")
     assert machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"") != before
@@ -369,5 +389,109 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     assert machine.succeed("cat /proc/sys/kernel/random/boot_id") != boot_id
     machine.succeed("systemctl start consumer.service")
+
+    base = "/var/lib/proton-pass-secrets"
+    set_link = machine.succeed("dirname \"$(cat /etc/proton-pass-test-path)\"").strip()
+    first = set_link.rsplit("/", 1)[1]
+    assert machine.succeed("cat /run/current-system/proton-pass-set-id").strip() == first
+    second = machine.succeed("cat /etc/proton-pass-test-second/proton-pass-set-id").strip()
+    assert len(second) == 64 and second != first
+    second_link = f"{base}/sets/{second}"
+
+    # An installer stopped right after it publishes keeps the directory it
+    # published, and leaves the previous one for proton-pass-prune.
+    machine.succeed("printf '%s\\n' test-token | proton-pass-render > /root/test.tar")
+    previous = machine.succeed(f"readlink {set_link}").strip()
+    machine.fail("strace -f -qq -o /dev/null -e inject=rename,renameat:signal=TERM proton-pass-install < /root/test.tar")
+    published = machine.succeed(f"readlink -e {set_link}").strip()
+    assert published != previous
+    machine.succeed(f"test -f {set_link}/password")
+    orphan = previous.removesuffix("/files")
+    machine.succeed(f"test -d {orphan}")
+
+    # A set published in the last 24 hours is kept.
+    machine.succeed("printf '%s\\n' test-token | /etc/proton-pass-test-second-apply")
+    machine.succeed(f"test \"$(stat -c '%a' {second_link}/password)\" = 440")
+    second_dir = machine.succeed(f"readlink -e {second_link}").strip().removesuffix("/files")
+    output = machine.succeed("proton-pass-prune")
+    assert f"keep {first}: used by /run/current-system" in output, output
+    assert f"keep {second}: published less than 24 hours ago" in output, output
+    assert f"keep {orphan}: no set uses it, but it changed less than 24 hours ago" in output, output
+    machine.succeed(f"touch -h -d '2 days ago' {set_link} {second_link}")
+    machine.succeed(f"touch -d '2 days ago' {orphan}")
+
+    # A system profile generation keeps its set; --dry-run removes nothing.
+    profiles = "/nix/var/nix/profiles"
+    machine.succeed(f"mkdir -p {profiles}/system-profiles")
+    machine.succeed(f"ln -s \"$(readlink -e /etc/proton-pass-test-second)\" {profiles}/system-42-link")
+    output = machine.succeed("proton-pass-prune --dry-run")
+    assert f"keep {first}: used by /run/current-system" in output, output
+    assert f"keep {second}: used by {profiles}/system-42-link" in output, output
+    assert f"would remove {orphan}: no set uses it" in output, output
+    machine.succeed(f"test -d {orphan} && test -d {second_dir}")
+    output = machine.succeed("proton-pass-prune")
+    assert f"remove {orphan}: no set uses it" in output, output
+    machine.succeed(f"test ! -e {orphan}")
+    machine.succeed(f"test -f {second_link}/password && test -f {set_link}/password")
+    machine.succeed(f"rm {profiles}/system-42-link")
+
+    # A specialisation of a generation, and an older generation that records
+    # no set ID but names the set in its units, also keep the set.
+    machine.succeed(
+        "mkdir -p /root/generations/special/specialisation /root/generations/legacy/etc/systemd/system",
+        ": > /root/generations/special/proton-pass-set-id",
+        "ln -s \"$(readlink -e /etc/proton-pass-test-second)\" /root/generations/special/specialisation/extra",
+        "ln -s /etc/proton-pass-test-second/etc/systemd/system/proton-pass-secret-password.service /root/generations/legacy/etc/systemd/system/",
+        f"ln -s /root/generations/special {profiles}/system-42-link",
+        f"ln -s /root/generations/legacy {profiles}/system-profiles/legacy",
+    )
+    output = machine.succeed("proton-pass-prune --dry-run")
+    assert f"keep {second}: used by {profiles}/system-42-link specialisation extra, {profiles}/system-profiles/legacy\n" in output, output
+    machine.succeed(f"rm {profiles}/system-42-link {profiles}/system-profiles/legacy")
+
+    # A generation that cannot be read stops the run before anything is removed.
+    machine.succeed("mkdir -p /root/generations/unknown")
+    for target in ["/nix/store/00000000000000000000000000000000-missing", "/root/generations/unknown"]:
+        machine.succeed(f"ln -sfn {target} {profiles}/system-43-link")
+        machine.succeed("! proton-pass-prune > /root/prune.out 2> /root/prune.err")
+        machine.succeed("grep -q 'Nothing was removed' /root/prune.err")
+        machine.succeed(f"test -f {second_link}/password && test -d {second_dir}")
+    machine.succeed(f"rm {profiles}/system-43-link")
+
+    # Once no generation uses it, the set is removed with its directory.
+    # Other state in the base directory is neither removed nor reported.
+    state = [f"{base}/.lock", f"{base}/pending-restarts", f"{base}/pending-restarts.new"]
+    machine.succeed(f"touch {' '.join(state)} && touch -d '2 days ago' {' '.join(state)}")
+    output = machine.succeed("proton-pass-prune --dry-run")
+    assert f"would remove {second}: no generation uses it ({second_dir})" in output, output
+    machine.succeed(f"test -f {second_link}/password")
+    output = machine.succeed("proton-pass-prune")
+    assert f"remove {second}: no generation uses it ({second_dir})" in output, output
+    assert f"keep {first}: used by /run/current-system" in output, output
+    machine.succeed(f"test ! -e {second_link} && test ! -L {second_link} && test ! -e {second_dir}")
+    assert "pending-restarts" not in output and ".lock" not in output, output
+    machine.succeed(f"test -f {' && test -f '.join(state)}")
+    machine.succeed(f"test -f {set_link}/password")
+    machine.succeed("systemctl restart consumer.service")
+
+    # The pre-switch check waits for a prune that holds the lock, and then
+    # sees the set that prune removed as missing. The issuer is signed out, so
+    # a missing set makes the check fail.
+    machine.succeed(
+        f"flock {base}/.lock sh -c 'touch /run/held; while test ! -e /run/release; do sleep 0.1; done' >/dev/null 2>&1 &"
+    )
+    machine.wait_until_succeeds("test -e /run/held")
+    machine.succeed(
+        "(rc=0; /etc/proton-pass-test-check /run/current-system switch > /run/check.out 2>&1 || rc=$?; echo $rc > /run/check.rc) >/dev/null 2>&1 &"
+    )
+    machine.wait_until_succeeds("test -e /run/check.rc || pgrep -f 'bin/flock 9$'")
+    machine.succeed("test ! -e /run/check.rc")
+    machine.succeed(f"rm -r \"$(readlink -e {set_link}/..)\" {set_link} && touch /run/release")
+    machine.wait_until_succeeds("test -e /run/check.rc")
+    assert machine.succeed("cat /run/check.rc").strip() != "0"
+    assert "sudo proton-pass-issuer login" in machine.succeed("cat /run/check.out"), machine.succeed("cat /run/check.out")
+    machine.succeed("printf '%s\\n' test-token | /etc/proton-pass-test-apply")
+    machine.succeed("/etc/proton-pass-test-check /run/current-system switch")
+    machine.succeed("systemctl restart consumer.service")
   '';
 }
