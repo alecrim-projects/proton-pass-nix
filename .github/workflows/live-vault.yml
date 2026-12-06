@@ -19,9 +19,6 @@ on:
 permissions:
   contents: read
 
-env:
-  NIXPKGS_URL: github:NixOS/nixpkgs/nixos-26.05
-
 jobs:
   live-vault:
     environment: ${{ inputs.environment }}
@@ -50,7 +47,7 @@ jobs:
         run: |
           bundle=$(nix build --impure --no-link --print-out-paths --expr '
             let
-              pkgs = (builtins.getFlake (builtins.getEnv "NIXPKGS_URL")).legacyPackages.x86_64-linux;
+              pkgs = import ./tests/nixpkgs.nix { };
             in import ./tests/live-deployment.nix { inherit pkgs; }
           ')
           "$bundle/cli/bin/pass-cli" --version

@@ -8,13 +8,25 @@ on:
 permissions:
   contents: read
 
-env:
-  NIXPKGS_URL: github:NixOS/nixpkgs/nixos-26.05
-
 jobs:
   deployment:
+    name: deployment (${{ matrix.runner }})
     if: github.repository == 'alecrim-projects/proton-pass-nix'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            test: integrationTest
+            nix_config: system-features = nixos-test benchmark big-parallel kvm
+          # Hosted arm64 runners have no KVM, so the test machine is a container.
+          - runner: ubuntu-24.04-arm
+            test: containerIntegrationTest
+            nix_config: |
+              system-features = nixos-test benchmark big-parallel uid-range
+              auto-allocate-uids = true
+              extra-experimental-features = auto-allocate-uids cgroups
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -22,21 +34,34 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
         with:
-          extra_nix_config: "system-features = nixos-test benchmark big-parallel kvm"
+          extra_nix_config: ${{ matrix.nix_config }}
       - name: Test deployment wrapper
         run: bash tests/deploy-wrapper.sh
       - name: Test deployment and offline restarts
         run: |
           nix build --impure --no-link --print-build-logs --expr '
             let
-              pkgs = (builtins.getFlake (builtins.getEnv "NIXPKGS_URL")).legacyPackages.x86_64-linux;
+              pkgs = import ./tests/nixpkgs.nix { };
               project = (import ./flake.nix).outputs { self = {}; };
-            in project.lib.integrationTest pkgs
+            in project.lib.${{ matrix.test }} pkgs
           '
+      - name: Build and run the pinned CLI fallback
+        run: |
+          bundle=$(nix build --impure --no-link --print-out-paths --expr '
+            let
+              pkgs = import ./tests/nixpkgs.nix { };
+            in import ./tests/live-deployment.nix { inherit pkgs; }
+          ')
+          "$bundle/cli/bin/pass-cli" --version
 
   runner-image:
+    name: runner-image (${{ matrix.runner }})
     if: github.repository == 'alecrim-projects/proton-pass-nix'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -48,9 +73,9 @@ jobs:
           docker run --rm -i --entrypoint bash proton-pass-nix-runner -es <<'EOF'
           test "$(id -u)" -ne 0
           ./bin/Runner.Listener --version
-          nix build --no-link --expr 'derivation {
+          nix build --impure --no-link --expr 'derivation {
             name = "runner-smoke";
-            system = "x86_64-linux";
+            system = builtins.currentSystem;
             builder = "/bin/bash";
             args = [ "-c" "printf ok > $out" ];
           }'
