@@ -13,5 +13,9 @@
       apps.aarch64-linux.deploy = deploy;
       nixosModules.default = import ./module.nix;
       lib.integrationTest = pkgs: import ./tests/deployment.nix { inherit pkgs; };
+      lib.containerIntegrationTest = pkgs: import ./tests/deployment.nix {
+        inherit pkgs;
+        container = true;
+      };
     };
 }

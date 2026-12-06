@@ -1,9 +1,11 @@
-{ pkgs }:
+# The test machine is a QEMU virtual machine by default. With `container`, it
+# is a systemd-nspawn container, which runs on hosts without KVM.
+{ pkgs, container ? false }:
 
 pkgs.testers.runNixOSTest {
   name = "proton-pass-deployment";
 
-  nodes.machine = { config, pkgs, ... }:
+  ${if container then "containers" else "nodes"}.machine = { config, pkgs, ... }:
     let
       mockCli = pkgs.writeShellApplication {
         name = "pass-cli";
@@ -127,6 +129,12 @@ pkgs.testers.runNixOSTest {
     machine.fail("systemctl is-active --quiet idle-consumer.service")
     boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id")
     machine.shutdown()
+    ${pkgs.lib.optionalString container ''
+      # The nixpkgs container driver keeps the stopped container's leader PID.
+      vars(machine).pop("get_systemd_process", None)
+      setattr(machine, "_notify_ready", False)
+      setattr(machine, "_notify_leader_pid", None)
+    ''}
     machine.start()
     machine.wait_for_unit("multi-user.target")
     assert machine.succeed("cat /proc/sys/kernel/random/boot_id") != boot_id
