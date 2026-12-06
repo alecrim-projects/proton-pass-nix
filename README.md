@@ -207,6 +207,118 @@ needed during initrd require a separate provisioning path.
 See the [Proton Pass token commands](https://protonpass.github.io/pass-cli/commands/personal-access-token/)
 and [secret reference syntax](https://protonpass.github.io/pass-cli/commands/contents/secret-references/).
 
+## Security
+
+This section says who can read what, so you can decide whether the tool fits
+your setup. Other local users on the deployment machine and the target are
+kept out: tokens travel on standard input rather than in command arguments,
+and installed files default to `root:root` with mode `0400`. Everyone named
+below is trusted with more than that.
+
+### The target and its SSH account
+
+The target's root account receives a viewer PAT on standard input (with
+`--token-file`, your own PAT; see [Supplied tokens](#supplied-tokens)). For a
+remote deployment, so does the SSH account's shell, which carries the command
+and its input to `sudo`. Either can use that PAT to read every field of each
+granted item, not only the fields the templates reference, until the
+deployment machine revokes it or it expires after one hour. Proton Pass grants
+access per item, not per field. Keep one item per disclosure boundary: do not
+store a value one host must not see in an item another host's template
+references.
+
+The SSH account runs Nix store programs through passwordless `sudo`, including
+the generation's `switch-to-configuration`, and can copy closures to the host.
+Treat it as root on the target.
+
+### Supplied tokens
+
+With `--token-file`, the target receives your PAT with whatever access it
+already has. The wrapper neither narrows nor revokes it, so a compromised
+target can keep using it until it expires or you delete it. Use one narrowly
+scoped PAT per host, granted only the items that host's templates reference.
+
+Keep token files outside the flake directory. A `path:` flake copies its whole
+directory into the Nix store, which every local user can read, and file
+permissions on the original do not carry over to the copy.
+
+### The native issuer
+
+With `vaultUser`, the host keeps a full Proton Pass session for the issuer
+account, with its key in plaintext beside it (`PROTON_PASS_KEY_PROVIDER=fs`).
+Root on that host and anything running as the issuer account can use the whole
+Proton account: read every item it can read and issue new tokens. Use a
+dedicated Proton account that can reach only the items your hosts need, and
+the dedicated system account described in
+[Deploy with a local `nixos-rebuild switch`](#deploy-with-a-local-nixos-rebuild-switch).
+
+With the wrapper, the issuer session stays on the deployment machine. The
+target receives only the temporary PAT, or your own PAT with `--token-file`.
+
+### The flake you deploy
+
+Deploying a flake trusts it with your Proton account. Its templates decide
+which items the temporary token is granted, and nothing outside the flake
+limits that list. It also supplies the code that runs as root on the target,
+and the Proton Pass CLI the wrapper runs on your machine when `pass-cli` is
+not on your `PATH`. Before creating a token, the wrapper prints the host and
+each vault and item it will grant to standard error. Review changes to
+templates as you would review code, and deploy only flakes whose writers you
+trust with every item your Proton account can grant.
+
+### Vault editors
+
+Anyone who can edit a referenced item controls bytes in the rendered file.
+In an `EnvironmentFile`, a value containing a line break would add settings of
+the editor's choosing. Unless you set `files.<name>.multiline = true`, the
+renderer rejects a file whose value adds a line break or contains a carriage
+return. That stops added lines only. A single-line value can still change
+later settings: systemd joins the next line onto a value that ends in a
+backslash, and an unbalanced quote swallows the lines that follow it. Use one
+value per file, consumed through `LoadCredential`, so no file format is
+involved and the service receives the value as a whole.
+
+`pass://` names resolve to the first match. Where a vault or item name can be
+duplicated, for example by someone else who can write to a shared vault,
+reference it by ID. This narrows the problem but does not remove it: when
+granting access, the wrapper tries each part as a name before trying it as an
+ID, so a vault or item whose name equals that ID is chosen first.
+
+### What stays on disk
+
+Templates are stored in the Nix store, which every local user can read, and in
+any binary cache that receives the closure. Never put a literal secret in a
+template.
+
+Each set of rendered files stays on disk as plaintext, with the owner, group
+and mode it was installed with, until `proton-pass-prune` removes it. Pruning
+is manual. It keeps every set that a retained generation still references and
+every set published in the last 24 hours. Removing a group's access in Nix
+therefore does not remove its access to the old set, and pruning alone does
+not either while the previous generation still references that set. To
+withdraw access, delete the generations that reference the old set and then
+run `proton-pass-prune`, or change the credential in Proton Pass and at the
+service that accepts it. Only changing the credential helps if the value was
+already read.
+
+Before reusing an installed set, for example in an offline switch, the module
+checks that the set's manifest matches and that each file exists. It does not
+check contents or permissions, so a non-root owner that changed its file's
+contents or mode goes undetected. Prefer root-owned files, and give services access through
+`LoadCredential` rather than ownership.
+
+### Revocation
+
+Revocation is best effort. The deployment machine deletes the temporary PAT
+after the target installs the files, or as soon as a step fails, and stops
+with an error if the deletion fails. If the wrapper is
+killed, the machine loses power, or Proton Pass is unreachable, the token stays
+valid until it expires one hour after it was issued. Revocation does not take
+back values already read. Proton documents a two-hour lifetime for sessions
+established with a PAT and immediate loss of access when a token is deleted;
+this project has not tested whether such a session outlives its token's
+expiry.
+
 ## Integration tests
 
 CI runs in `alecrim-projects/proton-pass-nix` on every pull request targeting
