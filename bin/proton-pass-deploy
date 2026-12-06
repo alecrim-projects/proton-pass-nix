@@ -130,6 +130,14 @@ if [[ "$action" == login || -z "$token_file" ]]; then
 fi
 apply="$(realpath "$bundle/apply")"
 paths=("$apply")
+if [[ "$action" == rotate ]]; then
+  if [[ ! -e "$bundle/restart" ]]; then
+    echo "This host's secrets bundle cannot record pending restarts. Run the deploy app from the flake revision that defines the host." >&2
+    exit 1
+  fi
+  restart="$(realpath "$bundle/restart")"
+  paths+=("$restart")
+fi
 
 run_as_root() {
   if [[ -n "$target" ]]; then
@@ -166,17 +174,14 @@ else
     run_as_root "$apply/bin/proton-pass-apply" "${apply_args[@]}")"
 fi
 
-if [[ "$action" == rotate && -n "$affected" ]]; then
-  units=()
-  while IFS= read -r unit; do
-    if [[ ! "$unit" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*\.service$ ]]; then
-      echo "Secrets were installed, but the target reported an invalid service name" >&2
-      exit 1
-    fi
-    units+=("$unit")
-  done <<< "$affected"
-  if ! run_as_root systemctl try-restart -- "${units[@]}" </dev/null; then
-    printf 'Secrets were installed, but could not restart all affected services: %s\n' "${units[*]}" >&2
+if [[ "$action" == rotate ]]; then
+  if [[ -n "$affected" ]]; then
+    printf 'Changed secret files are used by:\n%s\n' "${affected//[![:print:]$'\n']/?}" >&2
+  fi
+  # The target records restarts before it publishes files, so this also
+  # finishes an earlier rotation that stopped after publishing.
+  if ! run_as_root "$restart/bin/proton-pass-restart-pending" </dev/null; then
+    echo "Secrets were installed, but not every affected service restarted. Run rotate again to retry." >&2
     exit 1
   fi
 fi

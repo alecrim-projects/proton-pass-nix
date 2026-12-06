@@ -184,6 +184,8 @@ pkgs.testers.runNixOSTest {
       environment.etc."proton-pass-test-check".source = config.system.preSwitchChecksScript;
       environment.etc."proton-pass-test-apply".source =
         "${config.system.build.protonPassSecrets}/apply/bin/proton-pass-apply";
+      environment.etc."proton-pass-test-restart".source =
+        "${config.system.build.protonPassSecrets}/restart/bin/proton-pass-restart-pending";
       environment.etc."proton-pass-test-grants".source =
         "${config.system.build.protonPassSecrets}/grants";
       environment.systemPackages = [
@@ -191,6 +193,15 @@ pkgs.testers.runNixOSTest {
         config.system.build.protonPassInstall
       ];
       systemd.services.idle-consumer.serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
+      systemd.services.failed-consumer.serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.coreutils}/bin/false";
+      };
+      systemd.services.flaky-consumer.serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${pkgs.coreutils}/bin/test ! -e /run/flaky-consumer-fails";
+      };
       systemd.services.consumer.serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -274,14 +285,60 @@ pkgs.testers.runNixOSTest {
     assert machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"") == before
     machine.succeed("proton-pass-install < /run/test.tar")
     assert machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"") != before
+    pending = "/var/lib/proton-pass-secrets/pending-restarts"
+    machine.succeed(f"test ! -e {pending}")
+    machine.succeed("/etc/proton-pass-test-restart")
     unchanged = machine.succeed("printf '%s\\n' test-token | /etc/proton-pass-test-apply --report-changes")
     assert unchanged == ""
+    machine.succeed(f"test ! -e {pending}")
     invocation = machine.succeed("systemctl show -p InvocationID --value consumer")
     affected = machine.succeed("printf '%s\\n' rotated-token | /etc/proton-pass-test-apply --report-changes")
     assert affected.splitlines() == ["consumer.service", "idle-consumer.service"]
-    machine.succeed("systemctl try-restart -- consumer.service idle-consumer.service")
+    machine.succeed(f"test \"$(stat -c '%a %U:%G' {pending})\" = '600 root:root'")
+    # The rotation stops before its restart step. A retry finds no changed
+    # files and still finishes the restart from the record on the target.
+    unchanged = machine.succeed("printf '%s\\n' rotated-token | /etc/proton-pass-test-apply --report-changes")
+    assert unchanged == ""
+    assert machine.succeed(f"cat {pending}").splitlines() == ["consumer.service", "idle-consumer.service"]
+    assert machine.succeed("systemctl show -p InvocationID --value consumer") == invocation
+    machine.succeed("/etc/proton-pass-test-restart")
     assert machine.succeed("systemctl show -p InvocationID --value consumer") != invocation
     machine.fail("systemctl is-active --quiet idle-consumer.service")
+    machine.succeed(f"test ! -e {pending}")
+    # Stopped, failed and undefined units are dropped without being started.
+    # A unit whose restart fails stays recorded until a later run succeeds.
+    machine.fail("systemctl start failed-consumer.service")
+    machine.succeed("systemctl is-failed --quiet failed-consumer.service")
+    machine.succeed("systemctl start flaky-consumer.service")
+    machine.succeed("touch /run/flaky-consumer-fails")
+    invocation = machine.succeed("systemctl show -p InvocationID --value consumer")
+    machine.succeed(f"printf '%s\\n' consumer.service failed-consumer.service flaky-consumer.service gone.service idle-consumer.service > {pending}")
+    machine.fail("/etc/proton-pass-test-restart")
+    assert machine.succeed(f"cat {pending}").splitlines() == ["flaky-consumer.service"]
+    assert machine.succeed("systemctl show -p InvocationID --value consumer") != invocation
+    machine.succeed("systemctl is-failed --quiet failed-consumer.service")
+    machine.fail("systemctl is-active --quiet idle-consumer.service")
+    machine.fail("systemctl is-active --quiet gone.service")
+    machine.succeed("rm /run/flaky-consumer-fails")
+    machine.succeed("systemctl start flaky-consumer.service")
+    invocation = machine.succeed("systemctl show -p InvocationID --value flaky-consumer")
+    machine.succeed("/etc/proton-pass-test-restart")
+    assert machine.succeed("systemctl show -p InvocationID --value flaky-consumer") != invocation
+    machine.succeed(f"test ! -e {pending}")
+    # The record is written before the link is published: when publishing
+    # fails, the affected units are already recorded.
+    link = "$(dirname \"$(cat /etc/proton-pass-test-path)\")"
+    published = machine.succeed(f"readlink {link}").strip()
+    machine.succeed(f"rm {link} && mkdir {link} && touch {link}/blocker")
+    machine.fail("printf '%s\\n' test-token | /etc/proton-pass-test-apply --report-changes")
+    assert machine.succeed(f"cat {pending}").splitlines() == ["consumer.service", "idle-consumer.service"]
+    machine.succeed(f"rm -r {link} && ln -s {published} {link}")
+    machine.succeed("proton-pass-restart-pending")
+    machine.succeed(f"test ! -e {pending}")
+    # A record that is not a list of service names is kept for inspection.
+    machine.succeed(f"printf '%s\\n' '-bad.service' > {pending}")
+    machine.fail("/etc/proton-pass-test-restart")
+    machine.succeed(f"test -s {pending} && rm {pending}")
     machine.succeed("printf '# comment\\nTOKEN=updated\\n' | cmp - \"$(cat /etc/proton-pass-test-env-path)\"")
     # A value with a line break cannot add lines unless the file allows it.
     current = machine.succeed("readlink \"$(dirname \"$(cat /etc/proton-pass-test-path)\")\"")

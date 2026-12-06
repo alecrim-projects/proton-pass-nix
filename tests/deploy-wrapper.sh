@@ -7,8 +7,9 @@ trap 'rm -rf -- "$work"' EXIT
 export FIXTURE="$work"
 export PATH="$work/bin:$PATH"
 
-mkdir -p "$work"/{bin,secrets,apply/bin,cli/bin,system/bin,system/sw/bin,bundle}
+mkdir -p "$work"/{bin,secrets,apply/bin,restart/bin,cli/bin,system/bin,system/sw/bin,bundle}
 ln -s "$work/apply" "$work/secrets/apply"
+ln -s "$work/restart" "$work/secrets/restart"
 ln -s "$work/cli" "$work/secrets/cli"
 printf '%s\t%s\n' 'Demo Vault' 'Demo Item' > "$work/secrets/grants"
 ln -s "$work/secrets" "$work/bundle/secrets"
@@ -40,6 +41,7 @@ case "$1" in
   copy)
     test "$3" = ssh://deployer@test
     printf '%s\n' copy >> "$FIXTURE/events"
+    printf '%s\n' "${@:4}" > "$FIXTURE/copied"
     ;;
   *) exit 1 ;;
 esac
@@ -69,8 +71,21 @@ if [[ $# -gt 0 ]]; then
   test "$*" = --report-changes
   printf '%s\n' compare >> "$FIXTURE/events"
   if [[ "${UNCHANGED:-0}" == 0 ]]; then
+    # The target records the restart before it publishes the files.
+    printf '%s\n' consumer.service >> "$FIXTURE/pending"
     printf '%s\n' consumer.service
   fi
+fi
+MOCK
+cat > "$work/restart/bin/proton-pass-restart-pending" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+test $# = 0
+token-fd-closed $$
+printf '%s\n' pending >> "$FIXTURE/events"
+if [[ -s "$FIXTURE/pending" ]]; then
+  systemctl try-restart -- "$(sort -u "$FIXTURE/pending")"
+  rm "$FIXTURE/pending"
 fi
 MOCK
 cat > "$work/bin/systemctl" <<'MOCK'
@@ -158,7 +173,7 @@ for fd in "/proc/$1/fd/"*; do
   fi
 done
 MOCK
-chmod +x "$work"/{bin/*,apply/bin/*,cli/bin/*,system/bin/*,system/sw/bin/*}
+chmod +x "$work"/{bin/*,apply/bin/*,restart/bin/*,cli/bin/*,system/bin/*,system/sw/bin/*}
 
 assert_events() {
   diff -u <(printf '%s\n' "$@") "$work/events"
@@ -295,7 +310,11 @@ unset NOTICE_FILE
 "$wrapper" switch .#test --target deployer@test
 assert_events build info copy create list grant apply revoke profile switch
 "$wrapper" rotate .#test --target deployer@test
-assert_events build info copy create list grant apply compare revoke restart
+assert_events build info copy create list grant apply compare revoke pending restart
+diff -u <(printf '%s\n' "$work/apply" "$work/restart") "$work/copied"
+# The restart step runs after apply, so it must not inherit the token file.
+"$wrapper" rotate .#test --token-file "$work/token"
+assert_events build apply compare pending restart
 
 if FAIL_GRANT=1 "$wrapper" switch .#test; then exit 1; fi
 assert_events build info create list grant revoke
@@ -305,9 +324,26 @@ if FAIL_REVOKE=1 "$wrapper" switch .#test; then exit 1; fi
 assert_events build info create list grant apply revoke revoke
 
 UNCHANGED=1 "$wrapper" rotate .#test
-assert_events build info create list grant apply compare revoke
+assert_events build info create list grant apply compare revoke pending
 if FAIL_RESTART=1 "$wrapper" rotate .#test; then exit 1; fi
-assert_events build info create list grant apply compare revoke restart
+assert_events build info create list grant apply compare revoke pending restart
+UNCHANGED=1 "$wrapper" rotate .#test
+assert_events build info create list grant apply compare revoke pending restart
+
+# A rotation that fails after publishing is finished by a retry that finds no
+# changed files.
+if FAIL_REVOKE=1 "$wrapper" rotate .#test; then exit 1; fi
+assert_events build info create list grant apply compare revoke revoke
+UNCHANGED=1 "$wrapper" rotate .#test
+assert_events build info create list grant apply compare revoke pending restart
+test ! -e "$work/pending"
+
+# Without a restart entry, rotate stops before it issues a token.
+rm "$work/secrets/restart"
+if "$wrapper" rotate .#test 2>"$work/error"; then exit 1; fi
+assert_events build info
+grep -q 'cannot record pending restarts' "$work/error"
+ln -s "$work/restart" "$work/secrets/restart"
 
 rm -f "$work/authenticated"
 if LOGGED_OUT=1 "$wrapper" switch .#test --target deployer@test </dev/null 2>"$work/error"; then exit 1; fi
@@ -315,7 +351,7 @@ assert_events build info
 grep -q 'No usable Proton Pass session' "$work/error"
 
 printf 'yes\n' | LOGGED_OUT=1 script -q -e -c "'$wrapper' rotate .#test --target deployer@test" /dev/null
-assert_events build info login info copy create list grant apply compare revoke restart
+assert_events build info login info copy create list grant apply compare revoke pending restart
 
 rm "$work/bin/pass-cli"
 ln -sfn "$work/cli" "$work/secrets/cli"

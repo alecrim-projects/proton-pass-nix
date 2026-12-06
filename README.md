@@ -259,15 +259,25 @@ PAT in Proton Pass, and remove its persistent copy from the target.
 Use `rotate` with the same flake revision that defines the active host.
 It refreshes the secret files without switching the system. After revoking
 any PAT it issued, it restarts each active service listed for a file whose
-rendered contents changed. Stopped services stay stopped. If a restart fails,
-the new files remain installed and the command reports the affected services.
+rendered contents changed. Stopped and failed services stay stopped. Before
+publishing changed files, the target records the services to restart in
+`/var/lib/proton-pass-secrets/pending-restarts` (readable by root only), and
+it clears each entry once that restart succeeds. If revocation, the SSH
+connection or a restart fails after the files are published, the new files
+remain installed: run `rotate` again to finish the interrupted restarts, even
+though the retry finds no changed files. A recorded service that no longer
+exists is dropped. To finish pending restarts without a new token, for
+example while Proton Pass is unreachable, run `sudo proton-pass-restart-pending`
+on the target.
 
 ```sh
 nix run --inputs-from . proton-pass-nix#deploy -- rotate .#HOST
 ```
 
 Append `--target USER@HOST` for a remote rotation. The SSH account also needs
-permission to run `systemctl try-restart` via passwordless sudo.
+permission to run the bundle's `proton-pass-restart-pending` store path via
+passwordless sudo. Run the deploy app from the same flake revision as the
+host: `rotate` refuses a secrets bundle without a `restart` entry.
 
 For headless automation with an existing PAT, pass `--token-file "$TOKEN_FILE"`
 to either `switch` or `rotate`. The target still receives the PAT only for

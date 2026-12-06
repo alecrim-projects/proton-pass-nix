@@ -34,6 +34,8 @@ let
     else null;
   secretSet = "${base}/sets/${setId}";
   manifest = pkgs.writeText "proton-pass-manifest" setId;
+  pending = "${base}/pending-restarts";
+  systemctl = "${config.systemd.package}/bin/systemctl";
 
   render = pkgs.writeShellApplication {
     name = "proton-pass-render";
@@ -135,6 +137,19 @@ let
       ln -s -- "$work/files" "$work/current"
       chmod 0711 "$work/files"
       chmod 0711 "$work"
+      if [[ "$report_changes" == 1 && -s "$work/affected" ]]; then
+        # Record restarts before publishing, so an interrupted rotation can
+        # cause a spare restart but never a missed one.
+        {
+          if [[ -e ${pending} ]]; then
+            cat -- ${pending}
+          fi
+          cat -- "$work/affected"
+        } | LC_ALL=C sort -u > ${pending}.new
+        sync -- ${pending}.new
+        mv -fT -- ${pending}.new ${pending}
+        sync -- ${base}
+      fi
       mv -fT -- "$work/current" ${secretSet}
       published=1
       if [[ "$previous" =~ ^${base}/\.deploy\.[a-zA-Z0-9]{8}/files$ ]]; then
@@ -143,6 +158,60 @@ let
       if [[ "$report_changes" == 1 ]]; then
         LC_ALL=C sort -u "$work/affected"
       fi
+    '';
+  };
+
+  restartPending = pkgs.writeShellApplication {
+    name = "proton-pass-restart-pending";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux ];
+    text = ''
+      if [[ $# != 0 ]]; then
+        echo "Usage: proton-pass-restart-pending" >&2
+        exit 2
+      fi
+      umask 077
+      if [[ ! -d ${base} ]]; then
+        exit 0
+      fi
+      exec 9>${base}/.lock
+      flock 9
+      if [[ ! -e ${pending} ]]; then
+        exit 0
+      fi
+      units=()
+      while IFS= read -r unit || [[ -n "$unit" ]]; do
+        if [[ ! "$unit" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*\.service$ ]]; then
+          echo ${escapeShellArg "Invalid entry in ${pending}. Inspect the file, then remove it."} >&2
+          exit 1
+        fi
+        units+=("$unit")
+      done < ${pending}
+      remaining=()
+      for unit in "${"$"}{units[@]}"; do
+        if ! state="$(${systemctl} show -p ActiveState --value -- "$unit" </dev/null)"; then
+          remaining+=("$unit")
+          continue
+        fi
+        # A stopped, failed or undefined unit holds no credential, and starts
+        # later read the files that are already published.
+        if [[ "$state" == inactive || "$state" == failed ]]; then
+          continue
+        fi
+        if ! ${systemctl} try-restart -- "$unit" </dev/null; then
+          remaining+=("$unit")
+        fi
+      done
+      if [[ "${"$"}{#remaining[@]}" == 0 ]]; then
+        rm -f -- ${pending}
+        sync -- ${base}
+        exit 0
+      fi
+      printf '%s\n' "${"$"}{remaining[@]}" > ${pending}.new
+      sync -- ${pending}.new
+      mv -fT -- ${pending}.new ${pending}
+      sync -- ${base}
+      printf 'Could not restart these services, which may still use the previous secrets: %s\n' "${"$"}{remaining[*]}" >&2
+      exit 1
     '';
   };
 
@@ -372,6 +441,7 @@ in {
       { name = "renderer"; path = render; }
       { name = "installer"; path = install; }
       { name = "apply"; path = apply; }
+      { name = "restart"; path = restartPending; }
       { name = "cli"; path = cfg.package; }
       { name = "grants"; path = grants; }
       { name = "installed-path"; path = pkgs.writeText "proton-pass-installed-path" secretSet; }
@@ -381,6 +451,7 @@ in {
       { name = "system"; path = config.system.build.toplevel; }
     ];
     systemd.services = builtins.listToAttrs (mapAttrsToList provider files);
+    environment.systemPackages = [ restartPending ];
   } (lib.optionalAttrs (options.system ? preSwitchChecks) {
     system.preSwitchChecks.proton-pass-secrets = ''
       if [[ "$2" == switch || "$2" == boot ]] && ! ( ${installed} ); then
