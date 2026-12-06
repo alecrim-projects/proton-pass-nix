@@ -154,7 +154,12 @@ uses the bundled CLI when it is absent. If you run it from a terminal without
 a usable session, it offers browser sign-in on the deployment machine. You
 can also sign in separately by replacing `switch` with `login` in the command above.
 
-The command builds the exact NixOS generation from the locked flake. It
+The command builds the exact NixOS generation from the locked flake. Before
+it issues a token, it prints the host and every vault and item the token will
+be able to read to standard error. The templates in the flake decide this
+list, and the token can read every field of each listed item. The native
+`switch` hook prints the same list. The command does not ask for
+confirmation. It then
 issues a one-hour viewer PAT for the referenced items and streams it to the
 target over SSH for remote deployments. The target renders and verifies the
 secret files and discards its temporary CLI session. The deployment machine

@@ -43,6 +43,27 @@ with_proton_pat() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
+  # The deployed templates choose these grants, so show them before issuing.
+  local grant_lines=()
+  mapfile -t grant_lines < "$grants"
+  (
+    LC_ALL=C
+    # Quote like the shell, so name boundaries and spaces stay visible.
+    show() {
+      local quote="'\\''"
+      if [[ "$1" =~ ^[[:print:]]*$ ]]; then
+        printf "'%s'" "${1//\'/$quote}"
+      else
+        printf '%q' "$1"
+      fi
+    }
+    printf 'Issuing a one-hour Proton Pass token for host %s with read access to every field of:\n' "$(show "$host")"
+    for line in "${grant_lines[@]}"; do
+      IFS=$'\t' read -r vault item <<< "$line"
+      printf '  vault %s, item %s\n' "$(show "$vault")" "$(show "$item")"
+    done
+  ) >&2
+
   if ! issued="$("$cli" pat create --name "$pat_name" --expiration 1h --output human </dev/null 2>/dev/null)"; then
     echo "Could not issue a Proton Pass token. Check that the current session can manage personal access tokens." >&2
     exit 1
@@ -60,7 +81,8 @@ with_proton_pat() (
     exit 1
   fi
 
-  while IFS=$'\t' read -r vault item; do
+  for line in "${grant_lines[@]}"; do
+    IFS=$'\t' read -r vault item <<< "$line"
     # The URI allows either a name or an ID for each part.
     granted=0
     for vault_flag in --vault-name --share-id; do
@@ -76,7 +98,7 @@ with_proton_pat() (
       echo "Could not grant the temporary token read access to a declared Proton Pass item" >&2
       exit 1
     fi
-  done < "$grants"
+  done
 
   local result
   result="$("$@" <<< "$token")"

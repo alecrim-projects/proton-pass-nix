@@ -101,6 +101,10 @@ case "$2" in
   create)
     test "$3" = --name
     test "$5 $6 $7 $8" = '--expiration 1h --output human'
+    # The grants must already be on stderr when the token is created.
+    if [[ -n "${NOTICE_FILE:-}" ]]; then
+      grep -qFx "  vault 'Demo Vault', item 'Demo Item'" "$NOTICE_FILE"
+    fi
     printf '%s' "$4" > "$FIXTURE/issued"
     printf '%s\n' create >> "$FIXTURE/events"
     printf '%s\n' 'PROTON_PASS_PERSONAL_ACCESS_TOKEN=pst_test::key'
@@ -220,6 +224,42 @@ printf '%s %s\n' 4242 "\$mode"
 MOCK
 chmod +x "$work/other-owner/stat"
 PATH="$work/other-owner:$PATH" reject_token "$work/token" 'owned by you or root'
+
+# The host and each granted vault/item pair reach stderr before issuance, and
+# stdout carries only what the target reports.
+export NOTICE_FILE="$work/error"
+"$wrapper" switch .#test >"$work/output" 2>"$work/error"
+assert_events build info create list grant apply revoke profile switch
+test ! -s "$work/output"
+grep -qFx "Issuing a one-hour Proton Pass token for host 'test' with read access to every field of:" "$work/error"
+grep -qFx "  vault 'Demo Vault', item 'Demo Item'" "$work/error"
+issuance="$(realpath "$(dirname "$0")/../bin/proton-pass-issuance.sh")"
+(
+  # shellcheck source=bin/proton-pass-issuance.sh
+  source "$issuance"
+  # shellcheck disable=SC2016
+  with_proton_pat "$work/cli/bin/pass-cli" "$work/secrets/grants" test \
+    bash -c 'test "$(cat)" = pst_test::key; printf "%s\n" consumer.service'
+) >"$work/output" 2>"$work/error"
+assert_events create list grant revoke
+cmp <(printf consumer.service) "$work/output"
+test "$(grep -c '^  vault ' "$work/error")" = 1
+# Names are quoted so their boundaries are visible, and control characters are
+# escaped rather than sent to the terminal.
+printf '%s\t%s\n' 'Demo Vault' 'Demo Item' $'Bad\e]0;x\a' $'Item\r' \
+  'A, item B' 'Trail ' "O'Brien" Item > "$work/hostile-grants"
+if (
+  # shellcheck source=bin/proton-pass-issuance.sh
+  source "$issuance"
+  with_proton_pat "$work/cli/bin/pass-cli" "$work/hostile-grants" test true
+) >"$work/output" 2>"$work/error"; then exit 1; fi
+assert_events create list grant revoke
+test ! -s "$work/output"
+if LC_ALL=C grep -q $'[\e\a\r]' "$work/error"; then exit 1; fi
+grep -qFx "  vault \$'Bad\\E]0;x\\a', item \$'Item\\r'" "$work/error"
+grep -qFx "  vault 'A, item B', item 'Trail '" "$work/error"
+grep -qFx "  vault 'O'\\''Brien', item 'Item'" "$work/error"
+unset NOTICE_FILE
 
 "$wrapper" switch .#test --target deployer@test
 assert_events build info copy create list grant apply revoke profile switch
