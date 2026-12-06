@@ -240,6 +240,9 @@ let
       fi
       shopt -s nullglob
       # Hold the installer's lock, so no set is published during the run.
+      # Should the lock file be missing, create it for root alone: a local
+      # user who could open it could hold the lock and block every switch.
+      umask 077
       exec 9>${base}/.lock
       flock 9
       real_base="$(realpath -e -- ${base})"
@@ -673,10 +676,11 @@ in {
     # check for an installed set under that lock too. nixos-rebuild records
     # the new generation before this check runs: either prune starts later
     # and sees that generation, or it finishes first and this check finds the
-    # set missing. The lock is released before the installer takes it.
+    # set missing. The lock is released before the installer takes it, and
+    # the subshell's umask keeps a lock file created here private to root.
     system.preSwitchChecks.proton-pass-secrets = ''
       if [[ "$2" == switch || "$2" == boot ]] && ! {
-        [[ -d ${base} ]] && { ${pkgs.util-linux}/bin/flock 9 && ( ${installed} ); } 9>${base}/.lock
+        [[ -d ${base} ]] && ( umask 077 && { ${pkgs.util-linux}/bin/flock 9 && ${installed}; } 9>${base}/.lock )
       }; then
         ${if cfg.vaultUser == null then ''
           echo "Install this generation's Proton Pass secrets with proton-pass-deploy switch before switching" >&2

@@ -496,5 +496,11 @@ pkgs.testers.runNixOSTest {
     machine.succeed("printf '%s\\n' test-token | /etc/proton-pass-test-apply")
     machine.succeed("/etc/proton-pass-test-check /run/current-system switch")
     machine.succeed("systemctl restart consumer.service")
+
+    # A lock file that the check or prune has to create is private to root.
+    # A user who could open it could hold the lock and block every switch.
+    for command in ["/etc/proton-pass-test-check /run/current-system switch", "proton-pass-prune --dry-run"]:
+        machine.succeed(f"rm {base}/.lock && {command}")
+        assert machine.succeed(f"stat -c %a {base}/.lock").strip() == "600", command
   '';
 }
