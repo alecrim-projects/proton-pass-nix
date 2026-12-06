@@ -47,14 +47,15 @@ with_proton_pat() (
   local grant_lines=()
   mapfile -t grant_lines < "$grants"
   (
-    LC_ALL=C
-    # Quote like the shell, so name boundaries and spaces stay visible.
+    # Quote like the shell, so name boundaries and spaces stay visible. Names
+    # printable in the operator's locale are shown as written; anything else
+    # is escaped byte by byte, so no control sequence reaches the terminal.
     show() {
       local quote="'\\''"
       if [[ "$1" =~ ^[[:print:]]*$ ]]; then
         printf "'%s'" "${1//\'/$quote}"
       else
-        printf '%q' "$1"
+        (LC_ALL=C; printf '%q' "$1")
       fi
     }
     printf 'Issuing a one-hour Proton Pass token for host %s with read access to every field of:\n' "$(show "$host")"

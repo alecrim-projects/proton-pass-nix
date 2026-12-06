@@ -259,6 +259,37 @@ if LC_ALL=C grep -q $'[\e\a\r]' "$work/error"; then exit 1; fi
 grep -qFx "  vault \$'Bad\\E]0;x\\a', item \$'Item\\r'" "$work/error"
 grep -qFx "  vault 'A, item B', item 'Trail '" "$work/error"
 grep -qFx "  vault 'O'\\''Brien', item 'Item'" "$work/error"
+# Names printable in the operator's locale are shown as written; control
+# characters, C1 controls and invalid sequences are still escaped.
+printf '%s\t%s\n' 'Demo Vault' 'Demo Item' 'Produção' 'Câmeras' $'Bad\e]0;x\a' $'Item\r' \
+  $'In\xffvalid' $'C1\xc2\x9bx' > "$work/accented-grants"
+notice_in_locale() {
+  if (
+    # shellcheck source=bin/proton-pass-issuance.sh
+    source "$issuance"
+    LC_ALL=$1 with_proton_pat "$work/cli/bin/pass-cli" "$work/accented-grants" test true
+  ) >"$work/output" 2>"$work/error"; then exit 1; fi
+  assert_events create list grant revoke
+  test ! -s "$work/output"
+  if LC_ALL=C grep -q $'[\e\a\r]\|\xc2\x9b' "$work/error"; then exit 1; fi
+  grep -qFx "  vault \$'Bad\\E]0;x\\a', item \$'Item\\r'" "$work/error"
+  grep -qFx "  vault \$'In\\377valid', item \$'C1\\302\\233x'" "$work/error"
+}
+utf8_locale=
+for candidate in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+  if LC_ALL=$candidate bash -c '[[ $1 =~ ^[[:print:]]$ ]]' _ 'ç' 2>/dev/null; then
+    utf8_locale=$candidate
+    break
+  fi
+done
+if [[ -n "$utf8_locale" ]]; then
+  notice_in_locale "$utf8_locale"
+  grep -qFx "  vault 'Produção', item 'Câmeras'" "$work/error"
+else
+  echo "Skipping the accented grant notice test: no UTF-8 locale is available" >&2
+fi
+notice_in_locale C
+grep -qFx "  vault \$'Produ\\303\\247\\303\\243o', item \$'C\\303\\242meras'" "$work/error"
 unset NOTICE_FILE
 
 "$wrapper" switch .#test --target deployer@test
