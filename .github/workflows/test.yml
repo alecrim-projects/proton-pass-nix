@@ -37,6 +37,8 @@ jobs:
           extra_nix_config: ${{ matrix.nix_config }}
       - name: Test deployment wrapper
         run: bash tests/deploy-wrapper.sh
+      - name: Test runner entrypoint
+        run: bash tests/runner-entrypoint.sh
       - name: Test deployment and offline restarts
         run: |
           nix build --impure --no-link --print-build-logs --expr '

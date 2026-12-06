@@ -31,9 +31,10 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   export NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG$'\n'}extra-system-features = kvm"
 fi
 
-./config.sh --unattended --ephemeral \
+# The runner reads and clears ACTIONS_RUNNER_INPUT_TOKEN, which keeps the token
+# out of process arguments. A prefix assignment exports it to config.sh only.
+ACTIONS_RUNNER_INPUT_TOKEN="$token" ./config.sh --unattended --ephemeral \
   --url "$runner_url" "${scope_args[@]}" \
-  --token "$token" \
   --name "${RUNNER_NAME:-proton-pass-nix-$(hostname)}" \
   --labels "${RUNNER_LABELS:-proton-pass-nix}" \
   --work _work </dev/null

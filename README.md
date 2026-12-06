@@ -371,6 +371,10 @@ docker run --rm --init -i \
   proton-pass-nix-runner < "$RUNNER_TOKEN_FILE"
 ```
 
+The entrypoint reads the registration token from standard input and hands it
+to the runner's configuration step in the `ACTIONS_RUNNER_INPUT_TOKEN`
+environment variable, so it never appears in a process's arguments.
+
 To run NixOS VM tests with hardware acceleration, add
 `--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)"` to the Docker command.
 On rootless Podman, use `--group-add keep-groups` with a compatible OCI runtime
