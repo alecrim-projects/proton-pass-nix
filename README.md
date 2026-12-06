@@ -343,12 +343,23 @@ that need action on your side:
 - Every host's set ID changes, so the first switch after the update installs
   the secrets again. That switch needs Proton Pass and cannot run offline.
 - A file whose value spans lines, such as a private key, fails to render until
-  you set `files.<name>.multiline = true`.
+  you set `files.<name>.multiline = true`. Without that option, evaluation
+  fails for a template that contains a carriage return, for example from CRLF
+  line endings, or a `{{ pass://… }}` placeholder that spans lines.
 - `rotate` restarts services through the bundle's
   `proton-pass-restart-pending`. A sudo rule that allowed the SSH account to
   run `systemctl try-restart` must allow that store path instead.
-- `--token-file` refuses a file that other users can access or its group can
-  write.
+- `rotate` refuses a host built from an earlier revision of this module. Run
+  the wrapper from the host flake's locked input, as shown in
+  [Deploy with the wrapper](#deploy-with-the-wrapper), so the wrapper and the
+  host's module always come from the same revision.
+- `--token-file` accepts only a regular file owned by you or root, which other
+  users cannot access and its group cannot write. A pipe, `/dev/stdin` or a
+  process substitution is refused.
+- The module warns when `vaultUser` is `root` or a normal user. A dedicated
+  account starts without a session, so sign it in with
+  `sudo proton-pass-issuer login` before the next switch that needs new
+  secrets.
 - The old sets stay on disk. Once no generation uses them, remove them with
   `sudo proton-pass-prune`.
 

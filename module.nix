@@ -676,7 +676,9 @@ in {
     # check for an installed set under that lock too. nixos-rebuild records
     # the new generation before this check runs: either prune starts later
     # and sees that generation, or it finishes first and this check finds the
-    # set missing. The lock is released before the installer takes it, and
+    # set missing. That covers nixos-rebuild switch and boot only: a profile
+    # change made any other way is not ordered against prune, which the README
+    # tells operators. The lock is released before the installer takes it, and
     # the subshell's umask keeps a lock file created here private to root.
     system.preSwitchChecks.proton-pass-secrets = ''
       if [[ "$2" == switch || "$2" == boot ]] && ! {
