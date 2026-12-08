@@ -8,7 +8,21 @@ description = "Deployment-time Proton Pass secrets for NixOS"
 homepage = "https://github.com/alecrim-projects/proton-pass-nix"
 publish = false
 
+[lib]
+name = "proton_pass_nix"
+path = "src/lib.rs"
+
+[[bin]]
+name = "proton-pass-nix"
+path = "src/main.rs"
+
+[[bin]]
+name = "runner-entrypoint"
+path = "src/bin/runner-entrypoint.rs"
+
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 strip = true
