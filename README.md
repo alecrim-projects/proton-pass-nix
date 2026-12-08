@@ -371,6 +371,12 @@ kept out: tokens travel on standard input rather than in command arguments,
 and installed files default to `root:root` with mode `0400`. Everyone named
 below is trusted with more than that.
 
+The design the runtime is being changed into — a confined renderer, a verdict
+record written by the unit, and what the project does not claim — is described
+in [docs/security-model.md](docs/security-model.md). It is not what the shell
+path does today: the renderer currently runs as root, in the installer's
+process tree, with no transient unit and no verdict record.
+
 ### The target and its SSH account
 
 The target's root account receives a viewer PAT on standard input (with
@@ -482,14 +488,17 @@ expiry.
 
 CI runs in `alecrim-projects/proton-pass-nix` on every pull request targeting
 the repository, including PRs from forks. The `deployment` job runs the
-wrapper and runner entrypoint tests and the NixOS integration test without
-Proton credentials on GitHub-hosted runners, once per architecture:
+wrapper test and the NixOS integration test without Proton credentials on
+GitHub-hosted runners, once per architecture:
 `deployment (ubuntu-latest)` runs the VM test on x86-64, and
 `deployment (ubuntu-24.04-arm)` runs the container test on ARM64, because
 hosted ARM64 runners have no KVM. Both build against the nixpkgs revision
-pinned in [`tests/nixpkgs.nix`](tests/nixpkgs.nix). The `runner-image` job
-builds and smoke-tests the runner container on both architectures. PR
-workflows in forks of this repository skip these jobs.
+pinned in [`tests/nixpkgs.nix`](tests/nixpkgs.nix). The `record` and
+`isolation` jobs run the verdict-record and confined-renderer tests the same
+way, once per architecture. The `runner-image` job builds the runner
+container and runs [`tests/runner-image.sh`](tests/runner-image.sh) against
+it on both architectures. PR workflows in forks of this repository skip
+these jobs.
 
 Workflows reference third-party actions by commit and the runner image pins
 its base images by digest. Dependabot proposes updates weekly.
@@ -539,7 +548,7 @@ The [runner container](runner/Dockerfile) provides GitHub's Linux runner and
 Nix on amd64 and arm64. Use it for trusted jobs in a private repository.
 
 ```sh
-docker build -t proton-pass-nix-runner runner
+docker build -f runner/Dockerfile -t proton-pass-nix-runner .
 docker run --rm --init -i \
   -e RUNNER_URL="https://github.com/OWNER/PRIVATE-REPO" \
   proton-pass-nix-runner < "$RUNNER_TOKEN_FILE"
@@ -548,6 +557,9 @@ docker run --rm --init -i \
 The entrypoint reads the registration token from standard input and hands it
 to the runner's configuration step in the `ACTIONS_RUNNER_INPUT_TOKEN`
 environment variable, so it never appears in a process's arguments.
+
+The entrypoint is this crate's `runner-entrypoint` binary, built inside the
+image against the pinned nixpkgs, so the build context is the repository root.
 
 To run NixOS VM tests with hardware acceleration, add
 `--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)"` to the Docker command.
@@ -561,6 +573,10 @@ isolation. The runner does not require a Docker socket or privileged mode.
 Contributions and improvements are much appreciated! Thanks for thinking of contributing.
 We have only a couple rules (that we're reasonable about, if you're having issues meeting
 requirements, reach out!):
+
+The repository forbids regular expressions and keeps bash out of the runtime
+path; both rules, and the files still on the migration backlog, are described
+in [docs/security-model.md](docs/security-model.md).
 
 Use Conventional Commits for every commit. Use an imperative subject such as
 `fix(runner): validate registration scope`. Try to keep your commit message below

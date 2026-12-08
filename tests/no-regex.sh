@@ -26,9 +26,7 @@ self="tests/no-regex.sh"
 backlog="module.nix
 bin/proton-pass-deploy
 bin/proton-pass-issuance.sh
-runner/entrypoint.sh
 tests/deploy-wrapper.sh
-tests/runner-entrypoint.sh
 tests/deployment.nix"
 
 nix_banned="builtins.match
@@ -116,6 +114,14 @@ scan_grep() { # path
     case "$text" in
       *no-regex-ok*) markers=$((markers + 1)); continue ;;
     esac
+    # A reference such as pkgs.gnugrep is not an invocation: skip a match whose
+    # preceding character is part of a word.
+    before=${text%%"grep "*}
+    if [ -n "$before" ]; then
+      case "${before: -1}" in
+        [A-Za-z0-9_.-]) continue ;;
+      esac
+    fi
     case "$text" in
       *-F*) : ;;
       *) record "$file" "$line" "grep without -F" ;;

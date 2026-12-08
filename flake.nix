@@ -22,6 +22,11 @@
         inherit pkgs;
         container = true;
       };
+      lib.isolationTest = pkgs: import ./tests/isolation.nix { inherit pkgs; };
+      lib.containerIsolationTest = pkgs: import ./tests/isolation.nix {
+        inherit pkgs;
+        container = true;
+      };
       lib.protonPassNix = pkgs: pkgs.callPackage ./package.nix {
         src = pkgs.lib.fileset.toSource {
           root = ./.;

@@ -1,0 +1,6 @@
+# The runner image build context is the repository root.
+.git
+.codegraph
+target
+result
+result-*

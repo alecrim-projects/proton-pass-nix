@@ -37,8 +37,6 @@ jobs:
           extra_nix_config: ${{ matrix.nix_config }}
       - name: Test deployment wrapper
         run: bash tests/deploy-wrapper.sh
-      - name: Test runner entrypoint
-        run: bash tests/runner-entrypoint.sh
       - name: Test deployment and offline restarts
         run: |
           nix build --impure --no-link --print-build-logs --expr '
@@ -107,6 +105,41 @@ jobs:
             in project.lib.${{ matrix.test }} pkgs
           '
 
+  isolation:
+    name: isolation (${{ matrix.runner }})
+    if: github.repository == 'alecrim-projects/proton-pass-nix'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            test: isolationTest
+            nix_config: system-features = nixos-test benchmark big-parallel kvm
+          # Hosted arm64 runners have no KVM, so the test machine is a container.
+          - runner: ubuntu-24.04-arm
+            test: containerIsolationTest
+            nix_config: |
+              system-features = nixos-test benchmark big-parallel uid-range
+              auto-allocate-uids = true
+              extra-experimental-features = auto-allocate-uids cgroups
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: ${{ matrix.nix_config }}
+      - name: Test the isolation entry check
+        run: |
+          nix build --impure --no-link --print-build-logs --expr '
+            let
+              pkgs = import ./tests/nixpkgs.nix { };
+              project = (import ./flake.nix).outputs { self = {}; };
+            in project.lib.${{ matrix.test }} pkgs
+          '
+
   runner-image:
     name: runner-image (${{ matrix.runner }})
     if: github.repository == 'alecrim-projects/proton-pass-nix'
@@ -115,24 +148,13 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and smoke-test the runner image
-        run: |
-          docker build -t proton-pass-nix-runner runner
-          docker run --rm -i --entrypoint bash proton-pass-nix-runner -es <<'EOF'
-          test "$(id -u)" -ne 0
-          ./bin/Runner.Listener --version
-          nix build --impure --no-link --expr 'derivation {
-            name = "runner-smoke";
-            system = builtins.currentSystem;
-            builder = "/bin/bash";
-            args = [ "-c" "printf ok > $out" ];
-          }'
-          EOF
+      - name: Build and test the runner image
+        run: bash tests/runner-image.sh
 
   live-vault:
     if: >-
