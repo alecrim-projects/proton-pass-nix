@@ -1,6 +1,310 @@
 //! The self-hosted runner entrypoint.
+//!
+//! The runner image starts this binary instead of a shell script. It validates
+//! the registration scope, reads the registration token from standard input,
+//! hands the token to the runner's configuration step in the child's
+//! environment only, and then replaces itself with the runner, so the runner's
+//! exit status and signal behaviour are preserved.
+//!
+//! The token never reaches an argument vector, a diagnostic or the environment
+//! of the run step: it is held in a type without a `Debug` implementation, and
+//! every diagnostic is a fixed string.
 
-use std::process::ExitCode;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+
+/// The prefix every accepted registration URL starts with.
+const URL_PREFIX: &str = "https://github.com/";
+
+/// The runner group every organisation scope has to replace.
+const RESERVED_GROUP: &str = "default";
+
+/// The runner's configuration step, relative to the working directory.
+const CONFIG_SCRIPT: &str = "./config.sh";
+
+/// The runner itself, relative to the working directory.
+const RUN_SCRIPT: &str = "./run.sh";
+
+/// The work directory the configuration step is told to use.
+const WORK_DIRECTORY: &str = "_work";
+
+/// The labels a runner gets when `RUNNER_LABELS` is unset or empty.
+const DEFAULT_LABELS: &str = "proton-pass-nix";
+
+/// The prefix of the runner name when `RUNNER_NAME` is unset or empty.
+const NAME_PREFIX: &str = "proton-pass-nix-";
+
+/// The only place the registration token is handed to a child.
+const TOKEN_VARIABLE: &str = "ACTIONS_RUNNER_INPUT_TOKEN";
+
+/// The device whose accessibility enables the KVM feature.
+const KVM_DEVICE: &str = "/dev/kvm";
+
+/// The line appended to `NIX_CONFIG` when KVM is usable.
+const KVM_FEATURE: &str = "extra-system-features = kvm";
+
+/// Where the host name comes from, in order of preference. Both hold the same
+/// value the `hostname` command prints.
+const HOSTNAME_PATHS: [&str; 2] = ["/proc/sys/kernel/hostname", "/etc/hostname"];
+
+/// The longest line accepted from standard input. A registration token is
+/// short; the bound keeps a stray stream from growing the buffer without end.
+const MAX_TOKEN_BYTES: usize = 4096;
+
+/// Exit status of a refused registration.
+const REFUSED: u8 = 1;
+
+/// Exit status when a child could not be started at all.
+const NOT_STARTED: u8 = 127;
+
+/// The registration scope a runner URL selects.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// `https://github.com/OWNER/REPO`: no runner group exists.
+    Repository,
+    /// `https://github.com/ORG`: a dedicated runner group is required.
+    Organization { group: String },
+}
+
+/// Why a registration scope was refused. No variant carries input.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScopeError {
+    /// The URL is neither an organisation nor a repository URL.
+    InvalidUrl,
+    /// A repository scope cannot name a runner group.
+    GroupWithRepository,
+    /// An organisation scope needs a dedicated runner group.
+    GroupMissing,
+    /// The reserved default group cannot be used.
+    GroupReserved,
+    /// The group name contains a character that is not allowed.
+    GroupInvalid,
+}
+
+impl ScopeError {
+    /// The diagnostic for this refusal. It is a fixed string: nothing from the
+    /// environment reaches a log line.
+    fn message(&self) -> &'static str {
+        match self {
+            ScopeError::InvalidUrl => {
+                "Set RUNNER_URL to https://github.com/ORG or https://github.com/OWNER/REPO"
+            }
+            ScopeError::GroupWithRepository => "RUNNER_GROUP requires an organization URL",
+            ScopeError::GroupMissing | ScopeError::GroupReserved | ScopeError::GroupInvalid => {
+                "Set RUNNER_GROUP to the name of a dedicated organization runner group"
+            }
+        }
+    }
+}
+
+/// A registration token. There is deliberately no `Debug` implementation, so
+/// the value cannot be printed by accident.
+struct RegistrationToken {
+    value: String,
+}
+
+impl RegistrationToken {
+    /// The value, for the configuration child's environment and nowhere else.
+    fn expose(&self) -> &str {
+        &self.value
+    }
+}
+
+/// Why a registration token was refused. No variant carries input.
+#[derive(Debug, PartialEq, Eq)]
+enum TokenError {
+    /// Nothing was on the line.
+    Empty,
+    /// The line is longer than any registration token.
+    TooLong,
+    /// The line is not valid UTF-8.
+    Invalid,
+    /// Standard input could not be read.
+    Unreadable,
+}
+
+/// Whether `byte` may appear in an owner, an organisation or a repository name
+/// of a GitHub URL.
+fn is_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || byte == b'-'
+}
+
+/// Whether `segment` is one non-empty URL path segment.
+fn is_url_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(is_url_byte)
+}
+
+/// Whether `group` is a runner group name: it starts with an ASCII letter or
+/// digit, so it can never be read as an option, and continues with ASCII
+/// letters, digits, `_`, `.`, `-` and spaces.
+fn is_runner_group(group: &str) -> bool {
+    let mut bytes = group.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    bytes.all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || byte == b'-' || byte == b' '
+    })
+}
+
+/// Decide the registration scope from `RUNNER_URL` and `RUNNER_GROUP`.
+///
+/// A repository URL takes no group at all; an organisation URL requires a
+/// dedicated group, because the default group would let the runner pick up
+/// jobs from every repository of the organisation.
+pub fn resolve_scope(url: &str, group: &str) -> Result<Scope, ScopeError> {
+    let path = url.strip_prefix(URL_PREFIX).ok_or(ScopeError::InvalidUrl)?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    match path.split('/').collect::<Vec<&str>>().as_slice() {
+        [organization] if is_url_segment(organization) => {
+            if group.is_empty() {
+                return Err(ScopeError::GroupMissing);
+            }
+            if !is_runner_group(group) {
+                return Err(ScopeError::GroupInvalid);
+            }
+            if group.eq_ignore_ascii_case(RESERVED_GROUP) {
+                return Err(ScopeError::GroupReserved);
+            }
+            Ok(Scope::Organization { group: group.to_string() })
+        }
+        [owner, repository] if is_url_segment(owner) && is_url_segment(repository) => {
+            if !group.is_empty() {
+                return Err(ScopeError::GroupWithRepository);
+            }
+            Ok(Scope::Repository)
+        }
+        _ => Err(ScopeError::InvalidUrl),
+    }
+}
+
+/// The exact argument vector handed to the runner's configuration step.
+pub fn config_arguments(scope: &Scope, url: &str, name: &str, labels: &str) -> Vec<String> {
+    let mut arguments = vec![
+        "--unattended".to_string(),
+        "--ephemeral".to_string(),
+        "--url".to_string(),
+        url.to_string(),
+    ];
+    if let Scope::Organization { group } = scope {
+        arguments.push("--runnergroup".to_string());
+        arguments.push(group.clone());
+    }
+    arguments.push("--name".to_string());
+    arguments.push(name.to_string());
+    arguments.push("--labels".to_string());
+    arguments.push(labels.to_string());
+    arguments.push("--work".to_string());
+    arguments.push(WORK_DIRECTORY.to_string());
+    arguments
+}
+
+/// The runner name: `RUNNER_NAME`, or the host name behind a fixed prefix.
+/// An empty variable counts as unset.
+pub fn runner_name(configured: Option<&str>, hostname: &str) -> String {
+    match configured {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => format!("{NAME_PREFIX}{hostname}"),
+    }
+}
+
+/// The runner labels: `RUNNER_LABELS`, or the project default. An empty
+/// variable counts as unset.
+pub fn runner_labels(configured: Option<&str>) -> String {
+    match configured {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => DEFAULT_LABELS.to_string(),
+    }
+}
+
+/// The `NIX_CONFIG` the children see, or `None` when it stays as it is.
+///
+/// An existing value is preserved and the KVM feature is appended to it, so a
+/// host that configures Nix its own way keeps that configuration.
+pub fn nix_config(current: Option<&str>, kvm_usable: bool) -> Option<String> {
+    if !kvm_usable {
+        return None;
+    }
+    match current {
+        Some(existing) if !existing.is_empty() => Some(format!("{existing}\n{KVM_FEATURE}")),
+        _ => Some(KVM_FEATURE.to_string()),
+    }
+}
+
+/// Read one line of standard input as a registration token.
+///
+/// The line ends at the first newline or at end of file, whichever comes
+/// first: a token written without a trailing newline is accepted, and a token
+/// followed by a newline does not make the entrypoint wait for the stream to
+/// close. Nothing else on the stream is read.
+fn read_token_line<R: BufRead>(reader: &mut R) -> Result<RegistrationToken, TokenError> {
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(TokenError::Unreadable),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let line = newline.unwrap_or(available.len());
+        if raw.len() + line > MAX_TOKEN_BYTES {
+            return Err(TokenError::TooLong);
+        }
+        raw.extend_from_slice(&available[..line]);
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return Err(TokenError::Empty);
+    }
+    match String::from_utf8(raw) {
+        Ok(value) => Ok(RegistrationToken { value }),
+        Err(_) => Err(TokenError::Invalid),
+    }
+}
+
+/// The host name the default runner name is built from, or an empty string
+/// when it cannot be determined.
+fn hostname() -> String {
+    for path in HOSTNAME_PATHS {
+        let Ok(contents) = fs::read_to_string(path) else {
+            continue;
+        };
+        let name = contents.trim_end_matches(|character| character == '\n' || character == '\r');
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Whether the KVM device can be opened for reading and for writing. Opening
+/// it for both at once is the access check, and the handle is closed again
+/// immediately.
+fn kvm_is_usable() -> bool {
+    OpenOptions::new().read(true).write(true).open(KVM_DEVICE).is_ok()
+}
+
+/// The exit status this process reports when a child ends.
+fn exit_status_of(status: ExitStatus) -> u8 {
+    match status.code() {
+        Some(code) => u8::try_from(code).unwrap_or(REFUSED),
+        None => {
+            let signal = status.signal().unwrap_or(0);
+            u8::try_from(128 + signal).unwrap_or(REFUSED)
+        }
+    }
+}
 
 /// Run the entrypoint: validate the registration scope, read the registration
 /// token from standard input, configure the runner with the token in the
@@ -8,5 +312,300 @@ use std::process::ExitCode;
 ///
 /// A failed configuration must not start the runner.
 pub fn run() -> ExitCode {
-    unimplemented!("slice not implemented yet")
+    let url = env::var("RUNNER_URL").unwrap_or_default();
+    let group = env::var("RUNNER_GROUP").unwrap_or_default();
+    let scope = match resolve_scope(&url, &group) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("{}", error.message());
+            return ExitCode::from(REFUSED);
+        }
+    };
+
+    let token = match read_token_line(&mut io::stdin().lock()) {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("Supply a GitHub runner registration token on standard input");
+            return ExitCode::from(REFUSED);
+        }
+    };
+
+    let name = runner_name(env::var("RUNNER_NAME").ok().as_deref(), &hostname());
+    let labels = runner_labels(env::var("RUNNER_LABELS").ok().as_deref());
+    let nix_config = nix_config(env::var("NIX_CONFIG").ok().as_deref(), kvm_is_usable());
+
+    // The runner reads and clears ACTIONS_RUNNER_INPUT_TOKEN, which keeps the
+    // token out of process arguments. It is set on this child only.
+    let mut configure = Command::new(CONFIG_SCRIPT);
+    configure
+        .args(config_arguments(&scope, &url, &name, &labels))
+        .env(TOKEN_VARIABLE, token.expose())
+        .stdin(Stdio::null());
+    if let Some(value) = &nix_config {
+        configure.env("NIX_CONFIG", value);
+    }
+
+    let status = match configure.status() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("runner-entrypoint: could not start {CONFIG_SCRIPT}: {error}");
+            return ExitCode::from(NOT_STARTED);
+        }
+    };
+    drop(token);
+    if !status.success() {
+        return ExitCode::from(exit_status_of(status));
+    }
+
+    // Replacing this process keeps the exit status and the signal behaviour of
+    // the runner. The token is removed explicitly, so it cannot reach the run
+    // step even when the image already carried the variable.
+    let mut runner = Command::new(RUN_SCRIPT);
+    runner.env_remove(TOKEN_VARIABLE).stdin(Stdio::null());
+    if let Some(value) = &nix_config {
+        runner.env("NIX_CONFIG", value);
+    }
+    let error = runner.exec();
+    eprintln!("runner-entrypoint: could not start {RUN_SCRIPT}: {error}");
+    ExitCode::from(NOT_STARTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// A reader that hands out one line and then refuses to be read again, so
+    /// a caller that waits for end of file instead of stopping at the newline
+    /// fails instead of passing.
+    struct OneLine {
+        data: Vec<u8>,
+        position: usize,
+        exhausted: bool,
+    }
+
+    impl OneLine {
+        fn new(data: &[u8]) -> Self {
+            Self { data: data.to_vec(), position: 0, exhausted: false }
+        }
+    }
+
+    impl Read for OneLine {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let count = available.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&available[..count]);
+            self.consume(count);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for OneLine {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.exhausted {
+                return Err(io::Error::new(io::ErrorKind::Other, "read past the newline"));
+            }
+            Ok(&self.data[self.position..])
+        }
+
+        fn consume(&mut self, count: usize) {
+            let end = (self.position + count).min(self.data.len());
+            if self.data[self.position..end].contains(&b'\n') {
+                self.exhausted = true;
+            }
+            self.position = end;
+        }
+    }
+
+    fn scope_of(url: &str, group: &str) -> Result<Scope, ScopeError> {
+        resolve_scope(url, group)
+    }
+
+    #[test]
+    fn repository_urls_are_accepted_with_and_without_a_trailing_slash() {
+        assert_eq!(scope_of("https://github.com/owner/repo", ""), Ok(Scope::Repository));
+        assert_eq!(scope_of("https://github.com/owner/repo/", ""), Ok(Scope::Repository));
+        assert_eq!(scope_of("https://github.com/o_w.ner/re-po_1.x", ""), Ok(Scope::Repository));
+    }
+
+    #[test]
+    fn organization_urls_need_a_dedicated_group() {
+        let expected = |group: &str| Ok(Scope::Organization { group: group.to_string() });
+        assert_eq!(scope_of("https://github.com/org", "CI runners"), expected("CI runners"));
+        assert_eq!(scope_of("https://github.com/org/", "ci-1"), expected("ci-1"));
+        assert_eq!(scope_of("https://github.com/o_rg.1", "a.b_c-d e"), expected("a.b_c-d e"));
+        assert_eq!(scope_of("https://github.com/org", ""), Err(ScopeError::GroupMissing));
+    }
+
+    #[test]
+    fn a_repository_scope_refuses_a_group() {
+        assert_eq!(
+            scope_of("https://github.com/owner/repo", "ci"),
+            Err(ScopeError::GroupWithRepository)
+        );
+        assert_eq!(
+            scope_of("https://github.com/owner/repo/", "ci"),
+            Err(ScopeError::GroupWithRepository)
+        );
+    }
+
+    #[test]
+    fn other_urls_are_refused() {
+        for url in [
+            "",
+            "https://github.com",
+            "https://github.com/",
+            "https://example.com/owner/repo",
+            "http://github.com/owner/repo",
+            "https://github.com/owner/repo/extra",
+            "https://github.com/owner/repo//",
+            "https://github.com/owner//repo",
+            "https://github.com/owner/repo ",
+            " https://github.com/owner/repo",
+            "https://github.com/ow ner/repo",
+            "https://github.com/owner/re:po",
+            "https://github.com/owner/repo?x=1",
+            "https://www.github.com/owner/repo",
+            "https://github.com//org",
+        ] {
+            assert_eq!(scope_of(url, ""), Err(ScopeError::InvalidUrl), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_reserved_group_is_refused_in_any_ascii_case() {
+        for group in ["default", "Default", "DEFAULT", "dEfAuLt"] {
+            assert_eq!(
+                scope_of("https://github.com/org", group),
+                Err(ScopeError::GroupReserved),
+                "{group}"
+            );
+        }
+        assert_eq!(scope_of("https://github.com/org", "defaults"), Ok(Scope::Organization {
+            group: "defaults".to_string()
+        }));
+    }
+
+    #[test]
+    fn group_names_are_restricted() {
+        for group in ["-flag", "_ci", ".ci", " ci", "ci/runners", "ci:1", "ci\t", "ci\n", "ci*"] {
+            assert_eq!(
+                scope_of("https://github.com/org", group),
+                Err(ScopeError::GroupInvalid),
+                "{group}"
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_arguments_are_exact() {
+        assert_eq!(
+            config_arguments(&Scope::Repository, "https://github.com/owner/repo", "n", "l"),
+            vec![
+                "--unattended",
+                "--ephemeral",
+                "--url",
+                "https://github.com/owner/repo",
+                "--name",
+                "n",
+                "--labels",
+                "l",
+                "--work",
+                "_work",
+            ]
+        );
+        let organization = Scope::Organization { group: "CI runners".to_string() };
+        assert_eq!(
+            config_arguments(&organization, "https://github.com/org", "n", "l"),
+            vec![
+                "--unattended",
+                "--ephemeral",
+                "--url",
+                "https://github.com/org",
+                "--runnergroup",
+                "CI runners",
+                "--name",
+                "n",
+                "--labels",
+                "l",
+                "--work",
+                "_work",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_name_or_label_variable_counts_as_unset() {
+        assert_eq!(runner_name(Some("test-runner"), "host"), "test-runner");
+        assert_eq!(runner_name(Some(""), "host"), "proton-pass-nix-host");
+        assert_eq!(runner_name(None, "host"), "proton-pass-nix-host");
+        assert_eq!(runner_name(None, ""), "proton-pass-nix-");
+        assert_eq!(runner_labels(Some("a,b")), "a,b");
+        assert_eq!(runner_labels(Some("")), "proton-pass-nix");
+        assert_eq!(runner_labels(None), "proton-pass-nix");
+    }
+
+    #[test]
+    fn nix_config_keeps_an_existing_value() {
+        assert_eq!(nix_config(None, false), None);
+        assert_eq!(nix_config(Some(""), false), None);
+        assert_eq!(nix_config(Some("sandbox = false"), false), None);
+        assert_eq!(nix_config(None, true), Some("extra-system-features = kvm".to_string()));
+        assert_eq!(nix_config(Some(""), true), Some("extra-system-features = kvm".to_string()));
+        assert_eq!(
+            nix_config(Some("sandbox = false"), true),
+            Some("sandbox = false\nextra-system-features = kvm".to_string())
+        );
+    }
+
+    #[test]
+    fn a_token_without_a_final_newline_is_accepted() {
+        let token = read_token_line(&mut &b"AAAA-token"[..]).expect("token");
+        assert_eq!(token.expose(), "AAAA-token");
+    }
+
+    #[test]
+    fn a_token_with_a_final_newline_is_accepted() {
+        let token = read_token_line(&mut &b"AAAA-token\n"[..]).expect("token");
+        assert_eq!(token.expose(), "AAAA-token");
+    }
+
+    #[test]
+    fn only_the_first_line_is_read() {
+        let token = read_token_line(&mut &b"AAAA-token\nsecond line\n"[..]).expect("token");
+        assert_eq!(token.expose(), "AAAA-token");
+    }
+
+    #[test]
+    fn reading_stops_at_the_newline_without_waiting_for_the_end() {
+        let mut reader = OneLine::new(b"AAAA-token\nand more that never ends");
+        let token = read_token_line(&mut reader).expect("token");
+        assert_eq!(token.expose(), "AAAA-token");
+    }
+
+    #[test]
+    fn an_empty_token_is_refused() {
+        assert_eq!(read_token_line(&mut &b""[..]).err(), Some(TokenError::Empty));
+        assert_eq!(read_token_line(&mut &b"\n"[..]).err(), Some(TokenError::Empty));
+        assert_eq!(read_token_line(&mut &b"\nsecond"[..]).err(), Some(TokenError::Empty));
+    }
+
+    #[test]
+    fn an_oversized_token_is_refused() {
+        let mut long = vec![b'a'; MAX_TOKEN_BYTES + 1];
+        assert_eq!(read_token_line(&mut &long[..]).err(), Some(TokenError::TooLong));
+        long.truncate(MAX_TOKEN_BYTES);
+        assert_eq!(read_token_line(&mut &long[..]).expect("token").expose().len(), MAX_TOKEN_BYTES);
+    }
+
+    #[test]
+    fn a_token_that_is_not_utf8_is_refused() {
+        assert_eq!(read_token_line(&mut &[0xffu8, 0xfe][..]).err(), Some(TokenError::Invalid));
+    }
+
+    #[test]
+    fn a_carriage_return_stays_part_of_the_line() {
+        let token = read_token_line(&mut &b"AAAA-token\r\n"[..]).expect("token");
+        assert_eq!(token.expose(), "AAAA-token\r");
+    }
 }

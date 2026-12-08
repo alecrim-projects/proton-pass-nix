@@ -1,4 +1,31 @@
+# The self-hosted runner image.
+#
+# The crate lives at the repository root and not in this directory, so the
+# build context is the repository and the file is selected explicitly:
+#
+#     docker build -f runner/Dockerfile -t proton-pass-nix-runner .
+#
+# Only the files the entrypoint build needs are copied into the build stage.
+
 FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS nix
+
+# The entrypoint binary is built inside the image, against the nixpkgs revision
+# the tests already pin, so no binary is ever copied from a host. The build is
+# static: the Ubuntu stage below runs it without carrying a toolchain or a
+# libc of its own along.
+FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS build
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY tests/nixpkgs.nix ./tests/nixpkgs.nix
+COPY src ./src
+
+RUN set -eu; \
+    build='let pkgs = import ./tests/nixpkgs.nix { }; src = ./.; in pkgs.pkgsStatic.rustPlatform.buildRustPackage { pname = "proton-pass-nix"; version = "0.1.0"; inherit src; cargoLock.lockFile = src + "/Cargo.lock"; }'; \
+    nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
+        --option build-users-group '' \
+        build --impure --no-link --print-out-paths --expr "$build" > /entrypoint-path; \
+    cp "$(cat /entrypoint-path)/bin/runner-entrypoint" /runner-entrypoint
 
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
@@ -41,5 +68,5 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
     && ./bin/Runner.Listener --version \
     && nix --version
 
-COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
+COPY --from=build --chmod=0755 /runner-entrypoint /usr/local/bin/runner-entrypoint
 ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]
