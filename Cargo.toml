@@ -1,0 +1,14 @@
+[package]
+name = "proton-pass-nix"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT"
+description = "Deployment-time Proton Pass secrets for NixOS"
+homepage = "https://github.com/alecrim-projects/proton-pass-nix"
+publish = false
+
+[dependencies]
+
+[profile.release]
+strip = true

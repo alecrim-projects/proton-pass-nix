@@ -2,6 +2,9 @@
 /result
 /result-*
 
+# Rust build directory
+/target
+
 # Local environment and credentials
 /.direnv/
 /.env

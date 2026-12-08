@@ -17,5 +17,21 @@
         inherit pkgs;
         container = true;
       };
+      lib.recordTest = pkgs: import ./tests/record.nix { inherit pkgs; };
+      lib.containerRecordTest = pkgs: import ./tests/record.nix {
+        inherit pkgs;
+        container = true;
+      };
+      lib.protonPassNix = pkgs: pkgs.callPackage ./package.nix {
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./src
+          ];
+        };
+      };
+      lib.noRegexCheck = pkgs: src: import ./tests/no-regex.nix { inherit pkgs src; };
     };
 }

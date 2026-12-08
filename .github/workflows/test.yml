@@ -47,6 +47,22 @@ jobs:
               project = (import ./flake.nix).outputs { self = {}; };
             in project.lib.${{ matrix.test }} pkgs
           '
+      - name: Build the runtime binary
+        run: |
+          nix build --impure --no-link --expr '
+            let
+              pkgs = import ./tests/nixpkgs.nix { };
+              project = (import ./flake.nix).outputs { self = {}; };
+            in project.lib.protonPassNix pkgs
+          '
+      - name: Check the no-regex lint
+        run: |
+          nix build --impure --no-link --expr '
+            let
+              pkgs = import ./tests/nixpkgs.nix { };
+              project = (import ./flake.nix).outputs { self = {}; };
+            in project.lib.noRegexCheck pkgs ./.
+          '
       - name: Build and run the pinned CLI fallback
         run: |
           bundle=$(nix build --impure --no-link --print-out-paths --expr '
@@ -55,6 +71,41 @@ jobs:
             in import ./tests/live-deployment.nix { inherit pkgs; }
           ')
           "$bundle/cli/bin/pass-cli" --version
+
+  record:
+    name: record (${{ matrix.runner }})
+    if: github.repository == 'alecrim-projects/proton-pass-nix'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            test: recordTest
+            nix_config: system-features = nixos-test benchmark big-parallel kvm
+          # Hosted arm64 runners have no KVM, so the test machine is a container.
+          - runner: ubuntu-24.04-arm
+            test: containerRecordTest
+            nix_config: |
+              system-features = nixos-test benchmark big-parallel uid-range
+              auto-allocate-uids = true
+              extra-experimental-features = auto-allocate-uids cgroups
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: ${{ matrix.nix_config }}
+      - name: Test the verdict record
+        run: |
+          nix build --impure --no-link --print-build-logs --expr '
+            let
+              pkgs = import ./tests/nixpkgs.nix { };
+              project = (import ./flake.nix).outputs { self = {}; };
+            in project.lib.${{ matrix.test }} pkgs
+          '
 
   runner-image:
     name: runner-image (${{ matrix.runner }})
