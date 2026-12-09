@@ -75,7 +75,15 @@ pub enum SpecError {
     InvalidMode,
     InvalidService,
     InvalidSetId,
+    /// One of the four paths the document carries — `base`, `pending`,
+    /// `manifest` or a file's `path` — is the empty string.
     EmptyPath,
+    /// One of those four paths is not absolute, or carries a control
+    /// character, NUL among them.
+    InvalidPath,
+    /// A grant's vault or item is empty, starts with a dash, or carries a
+    /// control character, whitespace, `/`, `{` or `}`.
+    InvalidGrant,
 }
 
 /// Parse and validate a spec document. Unknown fields, an unknown schema
@@ -93,8 +101,10 @@ pub enum SpecError {
 /// 3. the typed document, which is where serde refuses an unknown field, a
 ///    duplicate key at any depth, a missing field and a wrong scalar type.
 ///
-/// Only then is the content validated, and only a fully validated document is
-/// returned.
+/// Only then is the content validated — the set id, the three paths the
+/// generation fixes, every file's name, owner, group, mode, services and path,
+/// the uniqueness of the file names, and every grant's vault and item — and
+/// only a fully validated document is returned.
 pub fn parse(document: &str) -> Result<Spec, SpecError> {
     let probe: VersionProbe = serde_json::from_str(document).map_err(|_| SpecError::NotJson)?;
     if probe.schema != SCHEMA_VERSION {
@@ -132,15 +142,17 @@ impl<'de> Visitor<'de> for VersionVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<VersionProbe, A::Error> {
         let mut schema: Option<u32> = None;
-        let mut seen: Vec<String> = Vec::new();
+        // A set, so a hostile object with many top-level keys costs a constant
+        // amount of work per key rather than a scan of everything seen so far.
+        let mut seen: HashSet<String> = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            let is_schema = key == SCHEMA_FIELD;
             // The message is fixed: a refusal never repeats a key from the
-            // document.
-            if seen.contains(&key) {
+            // document. The key is moved into the set, never cloned.
+            if !seen.insert(key) {
                 return Err(de::Error::custom("duplicate key in a spec document"));
             }
-            seen.push(key.clone());
-            if key == SCHEMA_FIELD {
+            if is_schema {
                 schema = Some(map.next_value::<u32>()?);
             } else {
                 // Skipped without allocating: a later schema may put anything
@@ -173,12 +185,17 @@ fn check_object_positions(value: &Value) -> Result<(), SpecError> {
     Ok(())
 }
 
-/// The content checks, in a fixed order: the set id, then every file in
-/// document order — name, owner and group, mode, services, path — and finally
-/// the uniqueness of the file names.
+/// The content checks, in a fixed order: the set id, then the three paths the
+/// generation fixes, then every file in document order — name, owner and
+/// group, mode, services, path — then the uniqueness of the file names, and
+/// finally every grant in document order — vault, then item.
 fn validate(spec: &Spec) -> Result<(), SpecError> {
     if !is_set_id(&spec.set_id) {
         return Err(SpecError::InvalidSetId);
+    }
+
+    for path in [&spec.base, &spec.pending, &spec.manifest] {
+        check_path(path)?;
     }
 
     for file in &spec.files {
@@ -196,9 +213,7 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
                 return Err(SpecError::InvalidService);
             }
         }
-        if file.path.is_empty() {
-            return Err(SpecError::EmptyPath);
-        }
+        check_path(&file.path)?;
     }
 
     let mut names: HashSet<&str> = HashSet::with_capacity(spec.files.len());
@@ -208,7 +223,51 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
         }
     }
 
+    for grant in &spec.grants {
+        if !is_grant_component(&grant.vault) || !is_grant_component(&grant.item) {
+            return Err(SpecError::InvalidGrant);
+        }
+    }
+
     Ok(())
+}
+
+/// Refuse a path that cannot be used as one: the empty string, a path that is
+/// not absolute, and a path that carries a control character — NUL among them,
+/// which would end a C string long before the path does. Nothing else is
+/// judged: a destination is not a name, and a space or a non-ASCII character
+/// in a directory is the generator's business.
+fn check_path(path: &str) -> Result<(), SpecError> {
+    if path.is_empty() {
+        return Err(SpecError::EmptyPath);
+    }
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return Err(SpecError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// Whether a grant component — a vault or an item — is safe to hand to the
+/// CLI as an argument value.
+///
+/// The module's own extraction of a `pass://` reference already excludes the
+/// empty value, `/`, `{`, `}` and every control character, and those are
+/// excluded here as well. Two more are refused here that the extraction
+/// admits: a leading dash, which an option parser reads as a flag rather than
+/// as a value, and whitespace. Refusing whitespace is stricter than the shell
+/// this replaces, and deliberately so: a grant is written to a file, printed
+/// for the operator and passed as an argument, and one opaque word survives
+/// all three without anyone having to quote it. A vault or an item whose name
+/// carries a space is refused as a result. The classes are the Unicode ones,
+/// so a C1 control and a Unicode separator are refused with the rest.
+fn is_grant_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.chars().all(|character| {
+            !character.is_control()
+                && !character.is_whitespace()
+                && !matches!(character, '/' | '{' | '}')
+        })
 }
 
 #[cfg(test)]
@@ -235,7 +294,8 @@ mod tests {
         file(name, "root", "root", "0400", &["app"], "/run/proton-pass/app.env")
     }
 
-    fn document(files: Value) -> String {
+    /// The whole document as a value, so that a test can replace one field.
+    fn base_document(files: Value) -> Value {
         json!({
             "schema": 1,
             "set_id": SET_ID,
@@ -245,11 +305,36 @@ mod tests {
             "files": files,
             "grants": [{ "vault": "Personal", "item": "app" }],
         })
-        .to_string()
+    }
+
+    fn document(files: Value) -> String {
+        base_document(files).to_string()
     }
 
     fn refusal(raw: &str) -> Option<SpecError> {
         parse(raw).err()
+    }
+
+    /// The refusal a document gets when one of the three paths the generation
+    /// fixes carries `value`.
+    fn refusal_with_path(field: &str, value: &str) -> Option<SpecError> {
+        let mut raw = base_document(json!([]));
+        raw[field] = json!(value);
+        parse(&raw.to_string()).err()
+    }
+
+    /// The refusal a document gets when a file's `path` carries `value`.
+    fn refusal_with_file_path(path: &str) -> Option<SpecError> {
+        let raw = document(json!([file("app.env", "root", "root", "0400", &[], path)]));
+        parse(&raw).err()
+    }
+
+    /// The refusal a document gets when a grant's vault or item carries a
+    /// value, with the other component well formed.
+    fn refusal_with_grant(vault: &str, item: &str) -> Option<SpecError> {
+        let mut raw = base_document(json!([]));
+        raw["grants"] = json!([{ "vault": vault, "item": item }]);
+        parse(&raw.to_string()).err()
     }
 
     #[test]
@@ -531,6 +616,24 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_key_among_many_keys_is_still_refused() {
+        // The probe has to answer the same question for a hostile object with
+        // thousands of top-level keys, so it keeps what it has seen in a set.
+        // A serialised document is the only way to write a duplicate key: a
+        // `Value` object cannot hold one.
+        let mut entries: Vec<String> = (0..4_000).map(|index| format!("\"k{index}\":1")).collect();
+        entries.push("\"k1\":2".to_string());
+        let raw = format!("{{\"schema\":1,{}}}", entries.join(","));
+        assert_eq!(refusal(&raw), Some(SpecError::NotJson));
+
+        // The same shape without a duplicate is refused for another reason:
+        // an unknown field, which the typed document refuses.
+        let entries: Vec<String> = (0..4_000).map(|index| format!("\"k{index}\":1")).collect();
+        let raw = format!("{{\"schema\":1,{}}}", entries.join(","));
+        assert_eq!(refusal(&raw), Some(SpecError::NotJson));
+    }
+
+    #[test]
     fn a_duplicate_file_name_is_refused() {
         let raw = document(json!([good_file("app.env"), good_file("app.env")]));
         assert_eq!(refusal(&raw), Some(SpecError::DuplicateFile));
@@ -648,30 +751,133 @@ mod tests {
 
     #[test]
     fn an_empty_path_is_refused() {
-        let raw = document(json!([file("app.env", "root", "root", "0400", &[], "")]));
-        assert_eq!(refusal(&raw), Some(SpecError::EmptyPath));
+        for field in ["base", "pending", "manifest"] {
+            assert_eq!(refusal_with_path(field, ""), Some(SpecError::EmptyPath), "for {field}");
+        }
+        assert_eq!(refusal_with_file_path(""), Some(SpecError::EmptyPath));
+    }
 
-        // A path of whitespace is not empty, and this build does not judge it.
-        let raw = document(json!([file("app.env", "root", "root", "0400", &[], " ")]));
-        assert!(parse(&raw).is_ok());
+    #[test]
+    fn a_path_that_cannot_be_used_is_refused() {
+        for bad in [
+            "base",             // relative
+            "nix/store/base",   // relative
+            "./base",           // relative
+            " base",            // relative
+            "/base\u{0}",       // NUL
+            "/base\u{1}",       // a C0 control
+            "/base\u{7f}",      // DEL
+            "/base\u{1b}[0m",   // an ANSI sequence
+            "/base\n",          // LF
+            "/base\r",          // CR
+            "/base\t",          // TAB
+            "/base\u{85}",      // a C1 control: the next line
+            "/base\u{9b}[0m",   // a C1 control: the 8-bit CSI
+        ] {
+            for field in ["base", "pending", "manifest"] {
+                assert_eq!(
+                    refusal_with_path(field, bad),
+                    Some(SpecError::InvalidPath),
+                    "for {field} {bad:?}"
+                );
+            }
+            assert_eq!(
+                refusal_with_file_path(bad),
+                Some(SpecError::InvalidPath),
+                "for a file path {bad:?}"
+            );
+        }
+
+        // A path is not a name: a space, a dot and a character outside ASCII
+        // are not judged here.
+        for good in [
+            "/base",
+            "/nix/store/base",
+            "/run/proton-pass/my app.env",
+            "/run/caf\u{e9}.env",
+            "/",
+        ] {
+            for field in ["base", "pending", "manifest"] {
+                assert_eq!(refusal_with_path(field, good), None, "for {field} {good:?}");
+            }
+            assert_eq!(refusal_with_file_path(good), None, "for a file path {good:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_grant_is_refused() {
+        for bad in [
+            "",
+            "-vault",
+            "--vault",
+            "a/b",
+            "/a",
+            "a{b",
+            "a}b",
+            "{",
+            "}",
+            "a b",
+            " a",
+            "a ",
+            "a\tb",
+            "a\nb",
+            "a\rb",
+            "\u{0}",
+            "a\u{0}b",
+            "a\u{1}b",
+            "a\u{7f}b",
+            "a\u{1b}[0m",
+            "\u{9b}",
+            "a\u{85}b",
+            "a\u{a0}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert_eq!(
+                refusal_with_grant(bad, "app"),
+                Some(SpecError::InvalidGrant),
+                "vault {bad:?}"
+            );
+            assert_eq!(
+                refusal_with_grant("Personal", bad),
+                Some(SpecError::InvalidGrant),
+                "item {bad:?}"
+            );
+        }
+
+        // A component is otherwise opaque: a dash that does not lead, a dot, a
+        // colon and a character outside ASCII are all accepted.
+        for good in ["Personal", "app", "a-b", "a.b", "a_b", "a:b", "0", "caf\u{e9}", "\u{4e2d}\u{6587}"] {
+            assert_eq!(refusal_with_grant(good, "app"), None, "vault {good:?}");
+            assert_eq!(refusal_with_grant("Personal", good), None, "item {good:?}");
+        }
+
+        // A document that grants nothing at all is a document like any other.
+        let mut raw = base_document(json!([]));
+        raw["grants"] = json!([]);
+        assert!(parse(&raw.to_string()).is_ok());
     }
 
     #[test]
     fn the_checks_run_in_a_fixed_order() {
-        // The set id comes before any file.
-        let mut raw = json!({
-            "schema": 1,
-            "set_id": "nope",
-            "base": "/base",
-            "pending": "/pending",
-            "manifest": "/manifest",
-            "files": [file("..", "root", "root", "9999", &["-x"], "")],
-            "grants": [],
-        });
+        // The set id comes before the paths the generation fixes.
+        let mut raw = base_document(json!([file("..", "root", "root", "9999", &["-x"], "")]));
+        raw["set_id"] = json!("nope");
+        raw["base"] = json!("relative");
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidSetId));
 
-        // Inside a file: name, owner and group, mode, services, path.
+        // Then those three paths, in field order.
         raw["set_id"] = json!(SET_ID);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidPath));
+        raw["base"] = json!("/base");
+        raw["pending"] = json!("");
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::EmptyPath));
+        raw["pending"] = json!("/pending");
+        raw["manifest"] = json!("/manifest\u{0}");
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidPath));
+        raw["manifest"] = json!("/manifest");
+
+        // Inside a file: name, owner and group, mode, services, path.
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidName));
         raw["files"] = json!([file("app.env", "-root", "root", "9999", &["-x"], "")]);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidOwnerOrGroup));
@@ -681,16 +887,58 @@ mod tests {
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidService));
         raw["files"] = json!([file("app.env", "root", "root", "0400", &[], "")]);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::EmptyPath));
+        raw["files"] = json!([file("app.env", "root", "root", "0400", &[], "relative")]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidPath));
 
-        // A file that is individually valid is checked for uniqueness last.
+        // A file that is individually valid is checked for uniqueness next.
         raw["files"] = json!([good_file("app.env"), good_file("app.env")]);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicateFile));
+
+        // And every grant comes last, vault before item.
+        raw["files"] = json!([good_file("app.env")]);
+        raw["grants"] = json!([{ "vault": "", "item": "-app" }]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidGrant));
+        raw["grants"] = json!([{ "vault": "Personal", "item": "-app" }]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidGrant));
+        raw["grants"] = json!([{ "vault": "Personal", "item": "app" }]);
+        assert!(parse(&raw.to_string()).is_ok());
 
         // A document that is wrong in a way the version decides is reported as
         // the version.
         raw["schema"] = json!(2);
         raw["extra"] = json!(true);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::UnknownSchema(2)));
+    }
+
+    #[test]
+    fn a_refusal_never_repeats_a_value_from_the_document() {
+        // The errors the new checks produce are fixed variants: whatever the
+        // document carried, the rendering of the error carries none of it.
+        let marker = "s3cret-marker";
+
+        let mut raw = base_document(json!([]));
+        raw["base"] = json!(format!("/{marker}\u{0}"));
+        raw["grants"] = json!([{ "vault": format!("{marker} "), "item": "app" }]);
+        let error = parse(&raw.to_string()).unwrap_err();
+        assert_eq!(error, SpecError::InvalidPath);
+        assert!(!format!("{error:?}").contains(marker));
+
+        raw["base"] = json!("/base");
+        let error = parse(&raw.to_string()).unwrap_err();
+        assert_eq!(error, SpecError::InvalidGrant);
+        assert!(!format!("{error:?}").contains(marker));
+
+        let raw = document(json!([file(
+            &format!("{marker}\u{0}"),
+            "root",
+            "root",
+            "0400",
+            &[],
+            "/run/app.env"
+        )]));
+        let error = parse(&raw).unwrap_err();
+        assert_eq!(error, SpecError::InvalidName);
+        assert!(!format!("{error:?}").contains(marker));
     }
 
     #[test]
