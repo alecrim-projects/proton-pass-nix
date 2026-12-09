@@ -2,14 +2,19 @@
 #
 # It builds the world one scenario needs, starts exactly one per-invocation
 # transient unit, and decides from evidence the confined renderer cannot
-# forge: what systemd recorded about the unit, the frame stream systemd wrote,
-# the published artefact in a directory the renderer cannot write, and the
-# offset of the token's file descriptor.
+# forge: the record the unit's ExecStopPost collector wrote into a root-owned
+# 0700 directory, the frame stream systemd wrote, the pass-cli record, the
+# published artefact in a directory the renderer cannot write, and the offset
+# of the token's file descriptor.
 #
-# It never reads a unit property to reach the verdict about the isolation: the
-# properties are recorded as evidence of what the manager did.
+# It never reads a unit property to reach a verdict. A transient unit that
+# succeeded is collected as soon as it is inactive, so a property read after
+# the run resurrects a stub that reports Result=success and NRestarts=0: the
+# verdict comes from the record the collector writes while the unit is still
+# loaded. The property reads that remain are labelled diagnostics and feed no
+# decision.
 #
-# Usage: ppn-iso-supervisor SCENARIO VARIANT RENDERER PASSCLI ISSUER
+# Usage: ppn-iso-supervisor SCENARIO VARIANT RENDERER PASSCLI ISSUER COLLECTOR
 #
 #   VARIANT is one of
 #     full        masks on, world-readable canaries, nothing created later
@@ -34,10 +39,12 @@ variant=$2
 renderer=$3
 pass_cli=$4
 issuer=$5
+collector=$6
 
 out=/run/ppn-iso-out
 token_dir=/run/ppn-iso-token
 publish_dir=/run/ppn-iso-published
+recorddir=/run/ppn-iso-record
 base=/var/lib/proton-pass-secrets
 issuer_home=/var/lib/proton-pass-issuer
 session=$issuer_home/session
@@ -73,7 +80,7 @@ systemctl stop 'ppn-iso-issuer-*' > /dev/null 2>&1
 systemctl reset-failed 'ppn-iso-render-*' > /dev/null 2>&1
 systemctl reset-failed 'ppn-iso-issuer-*' > /dev/null 2>&1
 
-rm -rf "$out" "$token_dir" "$publish_dir" "$base" "$issuer_home"
+rm -rf "$out" "$token_dir" "$publish_dir" "$recorddir" "$base" "$issuer_home"
 install -d -m 1777 "$out"
 install -d -m 0700 -o root -g root "$token_dir"
 install -d -m 0755 -o root -g root "$publish_dir"
@@ -81,6 +88,17 @@ install -d -m 0755 -o root -g root "$publish_dir"
 
 emit scenario "$scenario"
 emit variant "$variant"
+
+# The record directory is root-owned and private. The renderer runs as a
+# dynamic uid or a static unprivileged account, so it cannot write the
+# verdict; the collector runs with full privileges and can.
+install -d -m 0700 -o root -g root "$recorddir"
+suffix=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+record=$recorddir/rec-$scenario-$suffix
+printf '%s\n' "$record" > "/run/ppn-iso-record-path-$scenario"
+emit record "$record"
+emit recorddir_mode "$(stat -c %a "$recorddir")"
+emit recorddir_owner "$(stat -c %U:%G "$recorddir")"
 
 dir_mode=0755
 canary_mode=0644
@@ -161,7 +179,7 @@ systemd-run --unit="$issuer_unit" \
 
 issuer_wait=ok
 i=0
-while [ ! -s "$out/issuer-uid" ]; do
+while [ ! -s "$out/issuer-identity" ]; do
   i=$((i + 1))
   if [ "$i" -gt 200 ]; then
     issuer_wait=timeout
@@ -171,9 +189,11 @@ while [ ! -s "$out/issuer-uid" ]; do
 done
 emit issuer_wait "$issuer_wait"
 
-issuer_uid=$(cat "$out/issuer-uid" 2> /dev/null)
-issuer_gid=$(cat "$out/issuer-gid" 2> /dev/null)
-issuer_name=$(cat "$out/issuer-name" 2> /dev/null)
+# The issuer writes the whole identity to one file and renames it into place,
+# so a non-empty file is a complete identity.
+issuer_uid=$(field "$out/issuer-identity" uid)
+issuer_gid=$(field "$out/issuer-identity" gid)
+issuer_name=$(field "$out/issuer-identity" name)
 emit issuer_uid "${issuer_uid:-unknown}"
 emit issuer_gid "${issuer_gid:-unknown}"
 emit issuer_name "${issuer_name:-unknown}"
@@ -232,7 +252,8 @@ else
 fi
 
 # ---- the token ----------------------------------------------------------
-printf 'token-%s\n' "$scenario" > "$token"
+token_value=token-$scenario
+printf '%s\n' "$token_value" > "$token"
 chmod 0600 "$token"
 emit token "$token"
 
@@ -295,9 +316,14 @@ case "$variant" in
   *) props+=(-p "InaccessiblePaths=$issuer_home" -p "InaccessiblePaths=$base") ;;
 esac
 
+# The collector runs as ExecStopPost with full privileges and in the host mount
+# namespace, and it writes the record the verdict is read from. It also runs
+# when the unit failed to start, which is what the absent-path scenario needs.
+unit=ppn-iso-render-$scenario-$nonce
+props+=(-p "ExecStopPost=+$collector $record $unit")
+
 emit props "$(printf '%s ' "${props[@]}")"
 
-unit=
 attempts=0
 launcher_rc=0
 ns_wait=n/a
@@ -336,19 +362,21 @@ wait_for_unit_end() { # unit
 if [ "$variant" = setpriv ]; then
   # The same identity the unit would give: an unprivileged uid from the range
   # systemd draws dynamic users from, no supplementary groups, every capability
-  # set empty and no new privileges, but in the host mount namespace.
+  # set empty and no new privileges, but in the host mount namespace. setpriv
+  # copies the effective id to the saved one, so every uid and every gid is the
+  # same value here too.
   unit_uid=61184
   if [ "${issuer_uid:-}" = "$unit_uid" ]; then
     unit_uid=61185
   fi
   emit unit_uid "$unit_uid"
+  unit=
   attempts=$((attempts + 1))
   setpriv --reuid="$unit_uid" --regid="$unit_uid" --clear-groups \
     --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
     -- "$renderer" "${args[@]}" < "$token" > "$out/stdout" 2> "$out/stderr"
   launcher_rc=$?
 else
-  unit=ppn-iso-render-$scenario-$nonce
   attempts=$((attempts + 1))
   systemd-run --unit="$unit" "${props[@]}" -- "$renderer" "${args[@]}" \
     > "$out/launcher" 2>&1
@@ -391,20 +419,56 @@ emit launcher_rc "$launcher_rc"
 emit ns_wait "$ns_wait"
 emit unit_ns_observed "${unit_ns_observed:-none}"
 
-# ---- what the manager recorded -----------------------------------------
+# ---- what the collector recorded inside the unit ------------------------
+# The only source of the result, the exit code, the exit status and the
+# restart count. The record is written while the unit is still loaded, so it
+# cannot be the stub a read after collection returns.
+record_present=0
+if [ -f "$record" ]; then
+  record_present=1
+fi
+collector_uid=n/a
+record_unit=n/a
+record_job=n/a
 unit_result=n/a
 exec_main_code=n/a
 exec_main_status=n/a
-main_pid=n/a
 nrestarts=n/a
+if [ "$record_present" = 1 ]; then
+  collector_uid=$(field "$record" COLLECTOR_UID)
+  record_unit=$(field "$record" UNIT)
+  record_job=$(field "$record" JOB)
+  unit_result=$(field "$record" SERVICE_RESULT)
+  exec_main_code=$(field "$record" EXIT_CODE)
+  exec_main_status=$(field "$record" EXIT_STATUS)
+  nrestarts=$(field "$record" NRESTARTS)
+fi
+emit record_present "$record_present"
+emit collector_uid "${collector_uid:-unknown}"
+emit record_unit "${record_unit:-unknown}"
+emit record_job "${record_job:-none}"
+emit unit_result "${unit_result:-unknown}"
+emit exec_main_code "${exec_main_code:-unknown}"
+emit exec_main_status "${exec_main_status:-unknown}"
+emit nrestarts "${nrestarts:-unknown}"
+
+# ---- diagnostics only: what a property read after the unit ended claims --
+# Never used in a decision. A transient unit that succeeded is collected as
+# soon as it is inactive, so these reads can answer from a stub and claim a
+# success the unit never had.
+diag_result=unknown
+diag_exec_main_code=unknown
+diag_exec_main_status=unknown
+diag_main_pid=unknown
+diag_nrestarts=unknown
 units_started=0
 units_listed=0
 if [ -n "$unit" ]; then
-  unit_result=$(systemctl show -p Result --value "$unit" 2> /dev/null)
-  exec_main_code=$(systemctl show -p ExecMainCode --value "$unit" 2> /dev/null)
-  exec_main_status=$(systemctl show -p ExecMainStatus --value "$unit" 2> /dev/null)
-  main_pid=$(systemctl show -p MainPID --value "$unit" 2> /dev/null)
-  nrestarts=$(systemctl show -p NRestarts --value "$unit" 2> /dev/null)
+  diag_result=$(systemctl show -p Result --value "$unit" 2> /dev/null)
+  diag_exec_main_code=$(systemctl show -p ExecMainCode --value "$unit" 2> /dev/null)
+  diag_exec_main_status=$(systemctl show -p ExecMainStatus --value "$unit" 2> /dev/null)
+  diag_main_pid=$(systemctl show -p MainPID --value "$unit" 2> /dev/null)
+  diag_nrestarts=$(systemctl show -p NRestarts --value "$unit" 2> /dev/null)
   while IFS= read -r line; do
     if [ -n "$line" ]; then
       units_listed=$((units_listed + 1))
@@ -414,20 +478,22 @@ $(systemctl list-units --all --plain --no-legend "ppn-iso-render-$scenario-*" 2>
 EOF
   # A transient unit that succeeded is garbage collected as soon as it is
   # inactive, so the manager no longer lists it. The journal keeps every start
-  # of the unit, which is what "exactly one unit was started" has to count.
+  # of every unit of this scenario, which is what "exactly one unit was
+  # started" has to count: a query for one exact unit name would report one
+  # start even for a supervisor that retried under a new name.
   while IFS= read -r line; do
     case "$line" in
       *'Starting '*) units_started=$((units_started + 1)) ;;
     esac
   done <<EOF
-$(journalctl --no-pager -o cat -u "$unit.service" 2> /dev/null)
+$(journalctl --no-pager -o cat -u "ppn-iso-render-$scenario-*.service" 2> /dev/null)
 EOF
 fi
-emit unit_result "${unit_result:-unknown}"
-emit exec_main_code "${exec_main_code:-unknown}"
-emit exec_main_status "${exec_main_status:-unknown}"
-emit main_pid "${main_pid:-unknown}"
-emit nrestarts "${nrestarts:-unknown}"
+emit diag_result "${diag_result:-unknown}"
+emit diag_exec_main_code "${diag_exec_main_code:-unknown}"
+emit diag_exec_main_status "${diag_exec_main_status:-unknown}"
+emit diag_main_pid "${diag_main_pid:-unknown}"
+emit diag_nrestarts "${diag_nrestarts:-unknown}"
 emit units_started "$units_started"
 emit units_listed "$units_listed"
 
@@ -452,10 +518,30 @@ emit frames_lines "$frames_lines"
 emit frames_marker "$frames_marker"
 
 passcli_marker=0
+passcli_uid=none
+passcli_gid=none
+passcli_token=none
+passcli_argv=none
+passcli_argv_has_token=0
 if [ -f "$out/pass-cli-started" ]; then
   passcli_marker=1
+  passcli_uid=$(field "$out/pass-cli-started" uid)
+  passcli_gid=$(field "$out/pass-cli-started" gid)
+  passcli_token=$(field "$out/pass-cli-started" token)
+  passcli_argv=$(field "$out/pass-cli-started" argv)
+  case "$passcli_argv" in
+    *"$token_value"*) passcli_argv_has_token=1 ;;
+  esac
+  # The token must never reach a diagnostic, so it is redacted from the
+  # recorded argument vector before the report is written.
+  passcli_argv=${passcli_argv//"$token_value"/<redacted>}
 fi
 emit passcli_marker "$passcli_marker"
+emit passcli_uid "${passcli_uid:-none}"
+emit passcli_gid "${passcli_gid:-none}"
+emit passcli_token "${passcli_token:-none}"
+emit passcli_argv "${passcli_argv:-none}"
+emit passcli_argv_has_token "$passcli_argv_has_token"
 
 renderer_ns=$(field "$renderer_report" ns_mnt)
 ns_is_host=unknown
@@ -499,11 +585,30 @@ if [ "$variant" = recreate ]; then
   emit recreated_canary_probe "$canary_probe_reads"
 fi
 
+# The pass-cli stand-in records who started it, whether it was handed a token
+# and what its argument vector was. A renderer that never handed the token to
+# the child, or that put the token in the child's argument vector, is caught
+# here and not by the existence of the file alone.
+render_uid=$(field "$renderer_report" uid_eff)
+render_gid=$(field "$renderer_report" gid_eff)
+passcli_evidence_ok=0
+if [ "$passcli_marker" = 1 ] && [ "$passcli_token" = set ] \
+  && [ "$passcli_argv_has_token" = 0 ] \
+  && [ -n "$render_uid" ] && [ "$passcli_uid" = "$render_uid" ] \
+  && [ -n "$render_gid" ] && [ "$passcli_gid" = "$render_gid" ]; then
+  passcli_evidence_ok=1
+fi
+emit passcli_evidence_ok "$passcli_evidence_ok"
+
 # ---- the verdict --------------------------------------------------------
 published=NO
 if [ "$renderer_report_present" = 1 ] && [ "${allowed:-}" = 1 ] \
   && [ "$frames_lines" = 1 ] && [ "$frames_marker" = 1 ] \
-  && [ "$passcli_marker" = 1 ] && [ "$unit_result" = success ]; then
+  && [ "$passcli_marker" = 1 ] && [ "$passcli_evidence_ok" = 1 ] \
+  && [ "$record_present" = 1 ] && [ "${collector_uid:-}" = 0 ] \
+  && [ "$record_unit" = "$unit" ] && [ -z "$record_job" ] \
+  && [ "$unit_result" = success ] && [ "$exec_main_code" = exited ] \
+  && [ "$exec_main_status" = 0 ] && [ "$nrestarts" = 0 ]; then
   printf 'published\n' > "$publish_dir/$scenario"
   published=YES
 fi

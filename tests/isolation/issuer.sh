@@ -5,6 +5,10 @@
 # that identity to the supervisor, which then creates the session directory
 # owned by it, because root has to place the canary before the renderer starts.
 #
+# The whole identity is written to one file and renamed into place, so the
+# supervisor never reads a half-written identity: a reader that stopped as soon
+# as the uid appeared would otherwise be free to read a missing gid or name.
+#
 # Usage: ppn-iso-issuer OUT_DIR
 #
 # No shebang: writeShellApplication supplies the interpreter and the PATH.
@@ -15,8 +19,13 @@ if [ -z "$out" ]; then
   exit 2
 fi
 
-printf '%s\n' "$(id -u)" > "$out/issuer-uid"
-printf '%s\n' "$(id -g)" > "$out/issuer-gid"
-printf '%s\n' "$(id -un)" > "$out/issuer-name"
+tmp=$out/issuer-identity.tmp
+{
+  printf 'uid=%s\n' "$(id -u)"
+  printf 'gid=%s\n' "$(id -g)"
+  printf 'name=%s\n' "$(id -un)"
+} > "$tmp"
+
+mv "$tmp" "$out/issuer-identity"
 
 exit 0
