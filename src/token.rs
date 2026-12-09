@@ -132,9 +132,10 @@ pub fn is_safe_pat_id(id: &str) -> bool {
     // argument, or reach a terminal as a sequence. The classes are the Unicode
     // ones on purpose: an ASCII-only test lets a C1 control (U+0080 to U+009F,
     // the 8-bit CSI U+009B among them) and a Unicode separator (U+00A0,
-    // U+2028, U+2029) through. A format character renders as nothing or
-    // reorders what surrounds it, so it is refused as well. Everything else is
-    // opaque.
+    // U+2028, U+2029) through. A character that renders as nothing, as
+    // something other than what it is, or that reorders what surrounds it is
+    // refused as well — the class `is_format_character` documents. Everything
+    // else is opaque.
     if !id
         .chars()
         .all(|character| {
@@ -146,39 +147,69 @@ pub fn is_safe_pat_id(id: &str) -> bool {
     // A `/` and a `..` are path syntax, not id syntax: an id that may be
     // joined onto a directory must not be able to name another one, and an id
     // that carries either is not the opaque value it claims to be.
-    !id.contains('/') && !id.contains("..")
+    //
+    // A lone dot is refused as well, because it names the directory the id is
+    // joined onto: `dir.join(".")` is `dir`, so a removal that follows the join
+    // — `fs::remove_dir_all` on the joined path, say — empties the directory
+    // instead of removing one entry of it. The spec's own path rule refuses a
+    // `.` component for the same reason, and an id is one component. A dot
+    // that is part of a longer id is an ordinary character and stays accepted.
+    !id.contains('/') && !id.contains("..") && id != "."
 }
 
-/// Whether a character is a Unicode format character — general category Cf —
-/// or the unassigned code point inside the block that carries them.
+/// Whether a character renders as nothing, as something other than what it is,
+/// or reorders what surrounds it.
 ///
-/// These characters render as nothing, or reorder what surrounds them: the
-/// zero-width characters U+200B to U+200F, the bidirectional embeddings and
-/// overrides U+202A to U+202E, the isolates U+2066 to U+2069, the soft hyphen
-/// U+00AD and the byte-order mark U+FEFF among them. A value that carries one
-/// is not the value an operator reads: a terminal, a log line or a notice that
-/// is handed one can show something other than what was asked for, and two
-/// different values can look identical.
+/// The class is exactly three things, 435 code points in all:
+///
+/// 1. the Unicode general category Cf — the format characters, 170 code points
+///    in Unicode 16.0 — together with U+2065, the unassigned code point inside
+///    the block that carries them. These are the zero-width characters U+200B
+///    to U+200F, the bidirectional embeddings and overrides U+202A to U+202E,
+///    the isolates U+2066 to U+2069, the soft hyphen U+00AD and the byte-order
+///    mark U+FEFF among them;
+/// 2. the Default_Ignorable_Code_Point characters that are *not* Cf: U+034F
+///    COMBINING GRAPHEME JOINER, the Khmer vowel inherents U+17B4 and U+17B5,
+///    and the variation selectors U+FE00 to U+FE0F and U+E0100 to U+E01EF;
+/// 3. the blank fillers that render as nothing: U+2800 BRAILLE PATTERN BLANK
+///    and the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0.
+///
+/// It is deliberately not Cf alone. A value can render as something other than
+/// what it is without being a format character: `app\u{e0100}` and `app` are
+/// the same text to the operator reading a grant notice, and a grant or an id
+/// made of a Hangul filler or of a braille blank is one that renders empty.
+/// With the class, a value that carries one of these is not the value an
+/// operator reads: a terminal, a log line or a notice that is handed one can
+/// show something other than what was asked for, and two different values can
+/// look identical.
 ///
 /// The class is written out by hand, one range at a time, and every range is
-/// checked in the tests. It lives here because this module is a leaf: the spec
+/// checked in the tests, which also sweep the whole code-point range and pin
+/// the size of the class. It lives here because this module is a leaf: the spec
 /// validator already depends on the character-class validators, so sharing it
 /// in this direction keeps the crate's dependencies one-way.
 pub(crate) fn is_format_character(character: char) -> bool {
     matches!(
         character,
         '\u{ad}'                    // SOFT HYPHEN
+            | '\u{34f}'             // COMBINING GRAPHEME JOINER
             | '\u{600}'..='\u{605}' // ARABIC NUMBER SIGN .. ARABIC NUMBER MARK BELOW
             | '\u{61c}'             // ARABIC LETTER MARK
             | '\u{6dd}'             // ARABIC END OF AYAH
             | '\u{70f}'             // SYRIAC ABBREVIATION MARK
             | '\u{890}'..='\u{891}' // ARABIC POUND MARK ABOVE .. ARABIC PIASTRE MARK ABOVE
             | '\u{8e2}'             // ARABIC DISPUTED END OF AYAH
+            | '\u{115f}'..='\u{1160}' // HANGUL CHOSEONG FILLER .. HANGUL JUNGSEONG FILLER
+            | '\u{17b4}'..='\u{17b5}' // KHMER VOWEL INHERENT AQ .. KHMER VOWEL INHERENT AA
             | '\u{180e}'            // MONGOLIAN VOWEL SEPARATOR
             | '\u{200b}'..='\u{200f}' // ZERO WIDTH SPACE .. RIGHT-TO-LEFT MARK
             | '\u{202a}'..='\u{202e}' // LEFT-TO-RIGHT EMBEDDING .. RIGHT-TO-LEFT OVERRIDE
             | '\u{2060}'..='\u{206f}' // WORD JOINER .. NOMINAL DIGIT SHAPES
+            | '\u{2800}'            // BRAILLE PATTERN BLANK
+            | '\u{3164}'            // HANGUL FILLER
+            | '\u{fe00}'..='\u{fe0f}' // VARIATION SELECTOR-1 .. VARIATION SELECTOR-16
             | '\u{feff}'            // ZERO WIDTH NO-BREAK SPACE
+            | '\u{ffa0}'            // HALFWIDTH HANGUL FILLER
             | '\u{fff9}'..='\u{fffb}' // INTERLINEAR ANNOTATION ANCHOR .. TERMINATOR
             | '\u{110bd}'           // KAITHI NUMBER SIGN
             | '\u{110cd}'           // KAITHI NUMBER SIGN
@@ -187,6 +218,7 @@ pub(crate) fn is_format_character(character: char) -> bool {
             | '\u{1d173}'..='\u{1d17a}' // MUSICAL SYMBOL BEGIN BEAM .. END PHRASE
             | '\u{e0001}'           // LANGUAGE TAG
             | '\u{e0020}'..='\u{e007f}' // TAG SPACE .. CANCEL TAG
+            | '\u{e0100}'..='\u{e01ef}' // VARIATION SELECTOR-17 .. VARIATION SELECTOR-256
     )
 }
 
@@ -623,7 +655,6 @@ mod tests {
         assert!(is_safe_pat_id("a=b"));
         assert!(is_safe_pat_id("a:b"));
         assert!(is_safe_pat_id("a.b"));
-        assert!(is_safe_pat_id("."));
         assert!(is_safe_pat_id("\u{e9}"));
         assert!(is_safe_pat_id("\u{4e2d}\u{6587}"));
         assert!(is_safe_pat_id(&"a".repeat(MAX_PAT_ID_BYTES)));
@@ -693,21 +724,29 @@ mod tests {
         ] {
             assert!(!is_safe_pat_id(hostile), "for {hostile:?}");
         }
-        // A single dot is not path syntax: it names the directory the id is
-        // joined onto, and a dot inside an id is an ordinary character.
-        assert!(is_safe_pat_id("."));
+        // A lone dot is refused too: it is not a separator, but joined onto a
+        // directory it names that directory, so a removal that follows the join
+        // would empty the directory rather than remove one entry of it.
+        assert!(!is_safe_pat_id("."));
+        // A dot that is part of a longer id is an ordinary character: it names
+        // nothing on its own, because the id is a single component.
         assert!(is_safe_pat_id("a.b"));
         assert!(is_safe_pat_id("a.b.c"));
+        assert!(is_safe_pat_id(".a"));
+        assert!(is_safe_pat_id("a."));
     }
 
     #[test]
     fn an_invisible_character_in_an_id_is_refused() {
-        // The Unicode format characters, alone and in every position worth
-        // trying. A value that carries one is not the value an operator reads:
-        // the bidirectional overrides and isolates reorder what follows them,
-        // and the zero-width characters hide it.
+        // The characters that render as nothing or as something other than
+        // what they are, alone and in every position worth trying. A value that
+        // carries one is not the value an operator reads: the bidirectional
+        // overrides and isolates reorder what follows them, the zero-width
+        // characters hide it, and a variation selector or a filler makes two
+        // different values look like one — or one look like nothing at all.
         for hostile in [
             "\u{ad}",     // SOFT HYPHEN
+            "\u{34f}",    // COMBINING GRAPHEME JOINER
             "\u{600}",    // ARABIC NUMBER SIGN
             "\u{605}",    // ARABIC NUMBER MARK BELOW
             "\u{61c}",    // ARABIC LETTER MARK
@@ -716,6 +755,10 @@ mod tests {
             "\u{890}",    // ARABIC POUND MARK ABOVE
             "\u{891}",    // ARABIC PIASTRE MARK ABOVE
             "\u{8e2}",    // ARABIC DISPUTED END OF AYAH
+            "\u{115f}",   // HANGUL CHOSEONG FILLER
+            "\u{1160}",   // HANGUL JUNGSEONG FILLER
+            "\u{17b4}",   // KHMER VOWEL INHERENT AQ
+            "\u{17b5}",   // KHMER VOWEL INHERENT AA
             "\u{180e}",   // MONGOLIAN VOWEL SEPARATOR
             "\u{200b}",   // ZERO WIDTH SPACE
             "\u{200c}",   // ZERO WIDTH NON-JOINER
@@ -739,7 +782,12 @@ mod tests {
             "\u{2069}",   // POP DIRECTIONAL ISOLATE
             "\u{206a}",   // INHIBIT SYMMETRIC SWAPPING
             "\u{206f}",   // NOMINAL DIGIT SHAPES
+            "\u{2800}",   // BRAILLE PATTERN BLANK
+            "\u{3164}",   // HANGUL FILLER
+            "\u{fe00}",   // VARIATION SELECTOR-1
+            "\u{fe0f}",   // VARIATION SELECTOR-16
             "\u{feff}",   // ZERO WIDTH NO-BREAK SPACE
+            "\u{ffa0}",   // HALFWIDTH HANGUL FILLER
             "\u{fff9}",   // INTERLINEAR ANNOTATION ANCHOR
             "\u{fffb}",   // INTERLINEAR ANNOTATION TERMINATOR
             "\u{110bd}",  // KAITHI NUMBER SIGN
@@ -753,6 +801,8 @@ mod tests {
             "\u{e0001}",  // LANGUAGE TAG
             "\u{e0020}",  // TAG SPACE
             "\u{e007f}",  // CANCEL TAG
+            "\u{e0100}",  // VARIATION SELECTOR-17
+            "\u{e01ef}",  // VARIATION SELECTOR-256
         ] {
             assert!(!is_safe_pat_id(hostile), "for {hostile:?}");
             assert!(!is_safe_pat_id(&format!("a{hostile}")), "for {hostile:?}");
@@ -760,8 +810,21 @@ mod tests {
             assert!(!is_safe_pat_id(&format!("a{hostile}b")), "for {hostile:?}");
         }
 
+        // A value made of nothing but a filler renders as nothing at all.
+        for blank in ["\u{2800}", "\u{115f}", "\u{1160}", "\u{3164}", "\u{ffa0}"] {
+            assert!(!is_safe_pat_id(blank), "for {blank:?}");
+            assert!(!is_safe_pat_id(&format!("{blank}{blank}")), "for {blank:?}");
+        }
+
+        // Two values that differ only by a variation selector are one value to
+        // the eye, and both are refused rather than one of them accepted.
+        assert!(!is_safe_pat_id("app\u{e0100}"));
+        assert!(!is_safe_pat_id("app\u{fe0f}"));
+
         // The whole class, every code point of it, in a short id so that no
-        // length bound can be the reason for a refusal.
+        // length bound can be the reason for a refusal. The sweep also pins the
+        // size of the class, so a range that is added or dropped by accident
+        // cannot pass unnoticed.
         let mut count = 0usize;
         for character in '\u{0}'..='\u{10ffff}' {
             if is_format_character(character) {
@@ -769,34 +832,51 @@ mod tests {
                 assert!(!is_safe_pat_id(&format!("a{character}b")), "for {character:?}");
             }
         }
-        // The size of the ranges written out above: 1 + 6 + 1 + 1 + 1 + 2 + 1 +
-        // 1 + 5 + 5 + 16 + 1 + 3 + 1 + 1 + 16 + 4 + 8 + 1 + 96.
-        assert_eq!(count, 171);
+        // The size of the ranges written out above. The Cf ranges and U+2065 —
+        // 1 + 6 + 1 + 1 + 1 + 2 + 1 + 1 + 5 + 5 + 16 + 1 + 3 + 1 + 1 + 16 + 4 +
+        // 8 + 1 + 96, that is the 170 code points of category Cf in Unicode
+        // 16.0 plus the one unassigned code point inside their block — and the
+        // 264 Default_Ignorable and filler code points that are not Cf: 1 + 2 +
+        // 2 + 1 + 1 + 16 + 1 + 240.
+        assert_eq!(count, 171 + 264);
     }
 
     #[test]
     fn the_format_class_is_exactly_the_documented_ranges() {
         // The first and the last code point of every range are inside it...
         for inside in [
-            '\u{ad}', '\u{600}', '\u{605}', '\u{61c}', '\u{6dd}', '\u{70f}', '\u{890}', '\u{891}',
-            '\u{8e2}', '\u{180e}', '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}',
-            '\u{206f}', '\u{feff}', '\u{fff9}', '\u{fffb}', '\u{110bd}', '\u{110cd}', '\u{13430}',
-            '\u{1343f}', '\u{1bca0}', '\u{1bca3}', '\u{1d173}', '\u{1d17a}', '\u{e0001}',
-            '\u{e0020}', '\u{e007f}',
+            '\u{ad}', '\u{34f}', '\u{600}', '\u{605}', '\u{61c}', '\u{6dd}', '\u{70f}', '\u{890}',
+            '\u{891}', '\u{8e2}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{180e}',
+            '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}', '\u{206f}', '\u{2800}',
+            '\u{3164}', '\u{fe00}', '\u{fe0f}', '\u{feff}', '\u{ffa0}', '\u{fff9}', '\u{fffb}',
+            '\u{110bd}', '\u{110cd}', '\u{13430}', '\u{1343f}', '\u{1bca0}', '\u{1bca3}',
+            '\u{1d173}', '\u{1d17a}', '\u{e0001}', '\u{e0020}', '\u{e007f}', '\u{e0100}',
+            '\u{e01ef}',
         ] {
             assert!(is_format_character(inside), "for {inside:?}");
         }
         // ...and the code points on either side of every range are not.
         for outside in [
-            '\u{ac}', '\u{ae}', '\u{5ff}', '\u{606}', '\u{61b}', '\u{61d}', '\u{6dc}', '\u{6de}',
-            '\u{70e}', '\u{710}', '\u{88f}', '\u{892}', '\u{8e1}', '\u{8e3}', '\u{180d}', '\u{180f}',
-            '\u{200a}', '\u{2010}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{2070}', '\u{fefe}',
+            '\u{ac}', '\u{ae}', '\u{34e}', '\u{350}', '\u{5ff}', '\u{606}', '\u{61b}', '\u{61d}',
+            '\u{6dc}', '\u{6de}', '\u{70e}', '\u{710}', '\u{88f}', '\u{892}', '\u{8e1}', '\u{8e3}',
+            '\u{115e}', '\u{1161}', '\u{17b3}', '\u{17b6}', '\u{180d}', '\u{180f}', '\u{200a}',
+            '\u{2010}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{2070}', '\u{27ff}', '\u{2801}',
+            '\u{3163}', '\u{3165}', '\u{fdff}', '\u{fe10}', '\u{fefe}', '\u{ff9f}', '\u{ffa1}',
             '\u{fff8}', '\u{fffc}', '\u{110bc}', '\u{110be}', '\u{110cc}', '\u{110ce}', '\u{1342f}',
-            '\u{13440}', '\u{1bc9f}', '\u{1bca4}', '\u{1d172}', '\u{1d17b}', '\u{e0000}', '\u{e0002}',
-            '\u{e001f}', '\u{e0080}',
+            '\u{13440}', '\u{1bc9f}', '\u{1bca4}', '\u{1d172}', '\u{1d17b}', '\u{e0000}',
+            '\u{e0002}', '\u{e001f}', '\u{e0080}', '\u{e00ff}', '\u{e01f0}',
         ] {
             assert!(!is_format_character(outside), "for {outside:?}");
         }
+
+        // The class is not Cf alone: a Default_Ignorable code point that is not
+        // a format character, and a filler that is not Default_Ignorable at
+        // all, are both inside it.
+        assert!(is_format_character('\u{34f}'));
+        assert!(is_format_character('\u{fe00}'));
+        assert!(is_format_character('\u{e0100}'));
+        assert!(is_format_character('\u{2800}'));
+        assert!(is_format_character('\u{3164}'));
     }
 
     #[test]

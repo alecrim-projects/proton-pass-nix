@@ -4,7 +4,7 @@
 //! destinations, ownership and modes, and the vault and item pairs a token is
 //! granted; it never carries a secret value.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -83,12 +83,20 @@ pub enum SpecError {
     /// NUL among them, or has a component that is empty, `.` or `..` — which
     /// `/` alone, a path with no component at all, fails as well.
     InvalidPath,
-    /// Two of those four paths are the same destination: `base`, `pending`,
-    /// `manifest` and every file's `path` are pairwise distinct.
+    /// Two of those four paths are the same string: `base`, `pending`,
+    /// `manifest` and every file's `path` are pairwise distinct as written.
     DuplicatePath,
+    /// One of `pending`, `manifest` or a file's `path` is a path-component
+    /// prefix of `base`, of `pending`, of `manifest` or of another file's
+    /// `path`: one destination would have to be a directory that holds
+    /// another, and every destination but `base` is a regular file. `base` may
+    /// hold the others — the pending file lives inside it — so it is never the
+    /// prefix this refuses.
+    NestedPath,
     /// A grant's vault or item is empty, is nothing but spaces, starts with a
-    /// dash, or carries a control character, a Unicode format character,
-    /// whitespace other than the ASCII space, `/`, `{` or `}`.
+    /// dash, or carries a control character, a character that renders as
+    /// nothing or as something other than what it is, whitespace other than
+    /// the ASCII space, `/`, `{` or `}`.
     InvalidGrant,
 }
 
@@ -109,9 +117,19 @@ pub enum SpecError {
 ///
 /// Only then is the content validated — the set id, the three paths the
 /// generation fixes, every file's name, owner, group, mode, services and path,
-/// the uniqueness of the file names, the uniqueness of the destinations, and
-/// every grant's vault and item — and only a fully validated document is
-/// returned.
+/// the uniqueness of the file names, the lexical distinctness of the
+/// destinations, the freedom of the destinations from being a path-component
+/// prefix of one another, and every grant's vault and item — and only a fully
+/// validated document is returned.
+///
+/// Everything `parse` decides about a destination is decided on the string as
+/// written: two paths are distinct here when their bytes differ, and one is a
+/// prefix of another when its components line up. What a path *resolves* to is
+/// not something lexical validation can establish — `/var/run/x` and `/run/x`
+/// are one file on NixOS, where `/var/run` is a symlink to `/run`, a bind mount
+/// can make two lexical paths one, and a case-insensitive file system makes
+/// two spellings one — so resolving symlinks, mounts and case is the
+/// installer's job, not this function's.
 pub fn parse(document: &str) -> Result<Spec, SpecError> {
     let probe: VersionProbe = serde_json::from_str(document).map_err(|_| SpecError::NotJson)?;
     if probe.schema != SCHEMA_VERSION {
@@ -195,8 +213,9 @@ fn check_object_positions(value: &Value) -> Result<(), SpecError> {
 /// The content checks, in a fixed order: the set id, then the three paths the
 /// generation fixes, then every file in document order — name, owner and
 /// group, mode, services, path — then the uniqueness of the file names, then
-/// the uniqueness of the destinations, and finally every grant in document
-/// order — vault, then item.
+/// the lexical distinctness of the destinations, then the freedom of the
+/// destinations from being a path-component prefix of one another, and finally
+/// every grant in document order — vault, then item.
 fn validate(spec: &Spec) -> Result<(), SpecError> {
     if !is_set_id(&spec.set_id) {
         return Err(SpecError::InvalidSetId);
@@ -231,9 +250,10 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
         }
     }
 
-    // Every destination is distinct: two entries that resolve to one path would
-    // have the second overwrite the first, and a file whose destination is the
-    // pending file or the manifest would be read as one of them.
+    // Every destination is distinct as written: two entries with one string
+    // would have the second overwrite the first, and a file whose destination
+    // is the pending file or the manifest would be read as one of them. This
+    // is a lexical rule — see the note on `parse` about what it cannot decide.
     let mut destinations: HashSet<&str> = HashSet::with_capacity(spec.files.len() + 3);
     for destination in [&spec.base, &spec.pending, &spec.manifest] {
         if !destinations.insert(destination.as_str()) {
@@ -246,6 +266,31 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
         }
     }
 
+    // No destination but `base` is a path-component prefix of another: a
+    // regular file cannot be a directory that holds another destination, so
+    // `/run/app` and `/run/app/secret` cannot both be installed, and a file at
+    // `/var/lib` cannot coexist with a pending file under
+    // `/var/lib/proton-pass-secrets`. `base` is the one destination that may
+    // hold the others — the pending file is written inside it — so it is never
+    // inserted as a prefix; it is only walked, so a destination that would have
+    // to hold `base` is still refused.
+    let mut prefixes = ComponentTrie::new();
+    prefixes.insert(spec.pending.as_str());
+    prefixes.insert(spec.manifest.as_str());
+    for file in &spec.files {
+        prefixes.insert(file.path.as_str());
+    }
+    for destination in [&spec.base, &spec.pending, &spec.manifest] {
+        if prefixes.has_prefix(destination.as_str()) {
+            return Err(SpecError::NestedPath);
+        }
+    }
+    for file in &spec.files {
+        if prefixes.has_prefix(file.path.as_str()) {
+            return Err(SpecError::NestedPath);
+        }
+    }
+
     for grant in &spec.grants {
         if !is_grant_component(&grant.vault) || !is_grant_component(&grant.item) {
             return Err(SpecError::InvalidGrant);
@@ -255,15 +300,88 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
     Ok(())
 }
 
+/// A trie over path components.
+///
+/// It answers, in time linear in the total length of the paths it is given,
+/// whether a path it holds is a path-component prefix of another path. Walking
+/// a path and meeting a node that ends a held path with components still to
+/// come is exactly that: the held path names a directory that would have to
+/// contain the walked one.
+///
+/// The work is linear because a component is hashed once per walk rather than
+/// a whole prefix per prefix: a hostile document cannot turn a path of many
+/// components into a quadratic number of comparisons. Nothing recurses, so a
+/// path of a hundred thousand components costs no stack either.
+struct ComponentTrie<'a> {
+    /// Every node ever created, the root first. A node is referred to by its
+    /// index, so an insertion never has to borrow a parent while it grows one.
+    nodes: Vec<TrieNode<'a>>,
+}
+
+/// One node of a [`ComponentTrie`]: a path component, and what may follow it.
+struct TrieNode<'a> {
+    /// The components that follow this one, and the node each of them leads to.
+    children: HashMap<&'a str, usize>,
+    /// Whether a path inserted into the trie ends at this node.
+    ends: bool,
+}
+
+impl<'a> ComponentTrie<'a> {
+    fn new() -> Self {
+        ComponentTrie { nodes: vec![TrieNode { children: HashMap::new(), ends: false }] }
+    }
+
+    /// Insert a path, one component at a time. Every path here is absolute and
+    /// has passed `check_path`, so what precedes the first separator is the
+    /// root itself and every component after it names something.
+    fn insert(&mut self, path: &'a str) {
+        let mut index = 0usize;
+        for component in path.split('/').skip(1) {
+            let known = self.nodes[index].children.get(component).copied();
+            index = match known {
+                Some(child) => child,
+                None => {
+                    self.nodes.push(TrieNode { children: HashMap::new(), ends: false });
+                    let fresh = self.nodes.len() - 1;
+                    self.nodes[index].children.insert(component, fresh);
+                    fresh
+                }
+            };
+        }
+        self.nodes[index].ends = true;
+    }
+
+    /// Whether a path this trie holds is a strict path-component prefix of
+    /// `path`: a node that ends a held path, reached with at least one more
+    /// component still to walk. A held path that equals `path` is not a prefix
+    /// of it — that is a duplicate, and the check before this one refuses it.
+    fn has_prefix(&self, path: &str) -> bool {
+        let mut index = 0usize;
+        for component in path.split('/').skip(1) {
+            if self.nodes[index].ends {
+                return true;
+            }
+            match self.nodes[index].children.get(component) {
+                Some(child) => index = *child,
+                // No held path shares this component, so none can be a prefix
+                // of `path` from here on.
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
 /// Refuse a path that cannot be used as one: the empty string, a path that is
 /// not absolute, a path that carries a control character — NUL among them,
 /// which would end a C string long before the path does — and a path with a
-/// component that names nothing or that resolves somewhere else. The root
-/// alone has no component at all; `//` and a trailing slash carry an empty
-/// one; `.` and `..` resolve to a directory other than the one written, so
-/// `/var/lib/../../etc/shadow` is refused rather than left for the installer
-/// to resolve. Nothing else is judged: a destination is not a name, and a
-/// space or a non-ASCII character in a directory is the generator's business.
+/// component that names nothing, that names the directory itself, or that names
+/// its parent. The root alone has no component at all; `//` and a trailing
+/// slash carry an empty one; `.` and `..` are refused on their face, so
+/// `/var/lib/../../etc/shadow` is refused here rather than handed to the
+/// installer to resolve. Nothing else is judged: a destination is not a name,
+/// and a space or a non-ASCII character in a directory is the generator's
+/// business. Nothing is resolved either — see the note on `parse`.
 fn check_path(path: &str) -> Result<(), SpecError> {
     if path.is_empty() {
         return Err(SpecError::EmptyPath);
@@ -289,7 +407,7 @@ fn check_path(path: &str) -> Result<(), SpecError> {
 /// here as well. Three more are refused here that the extraction admits: a
 /// leading dash, which an option parser reads as a flag rather than as a
 /// value; every whitespace character other than the ASCII space; and the
-/// Unicode format characters.
+/// characters that render as nothing or as something other than what they are.
 ///
 /// The ASCII space is admitted because the extraction admits it and because a
 /// Proton Pass item may be named with spaces: `{{ pass://Work/API Keys/api_key }}`
@@ -297,13 +415,17 @@ fn check_path(path: &str) -> Result<(), SpecError> {
 /// component as one argument value, so nothing has to quote it. Every other
 /// whitespace is refused — the separators U+00A0, U+2028 and U+2029 among
 /// them, which a notice that checks only `is_control()` would print as
-/// ordinary text while a terminal breaks a line there. The format characters
-/// are refused because they render as nothing or reorder what surrounds them,
-/// the bidirectional overrides U+202A to U+202E and the isolates U+2066 to
-/// U+2069 among them, so a hostile flake could otherwise make the operator's
-/// grant notice show something other than what was granted. A component made
-/// of nothing but spaces names nothing. The control class is the Unicode one,
-/// so a C1 control is refused with the rest.
+/// ordinary text while a terminal breaks a line there. The invisible class is
+/// refused because it renders as nothing, as something other than what it is,
+/// or reorders what surrounds it — the bidirectional overrides U+202A to U+202E
+/// and the isolates U+2066 to U+2069 among them, and the variation selectors
+/// and fillers that make two different values look like one or one look like
+/// nothing — so a hostile flake could otherwise make the operator's grant
+/// notice show something other than what was granted. The class is the one
+/// `crate::token::is_format_character` documents, and it is deliberately not
+/// the format characters alone. A component made of nothing but spaces names
+/// nothing. The control class is the Unicode one, so a C1 control is refused
+/// with the rest.
 fn is_grant_component(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
@@ -733,8 +855,8 @@ mod tests {
             assert_eq!(refusal(&raw), Some(SpecError::DuplicatePath), "for {destination:?}");
         }
 
-        // Two files that resolve to one destination, whatever their names,
-        // owners, modes and services.
+        // Two files with one destination string, whatever their names, owners,
+        // modes and services.
         let raw = document(json!([
             good_file("app.env"),
             file("other.env", "app", "users", "0640", &["a@1"], "/run/proton-pass/app.env"),
@@ -749,20 +871,139 @@ mod tests {
         ]));
         assert_eq!(refusal(&raw), Some(SpecError::DuplicatePath));
 
-        // A destination that differs only in case is a different destination.
+        // A destination that differs only in case is a different string, and
+        // whether the two are one file on disk is the installer's business:
+        // this check is lexical.
         let raw = document(json!([
             good_file("app.env"),
             file("other.env", "root", "root", "0400", &[], "/run/proton-pass/App.env"),
         ]));
         assert!(parse(&raw).is_ok());
 
-        // The same path written twice with a component that resolves to itself
-        // is one destination, and such a path is refused before this check.
+        // A path with a `.` component is a path that names something other
+        // than what it says, and it is refused before this check.
         let raw = document(json!([
             good_file("app.env"),
             file("other.env", "root", "root", "0400", &[], "/run/proton-pass/./app.env"),
         ]));
         assert_eq!(refusal(&raw), Some(SpecError::InvalidPath));
+    }
+
+    #[test]
+    fn a_destination_that_holds_another_destination_is_refused() {
+        // A regular file cannot be a directory that holds another destination.
+        // Every shape the rule has to catch, one case each.
+
+        // A file's destination that holds another file's destination, in either
+        // document order and at more than one component of depth.
+        for files in [
+            json!([
+                file("app.env", "root", "root", "0400", &[], "/run/app"),
+                file("secret.env", "root", "root", "0400", &[], "/run/app/secret"),
+            ]),
+            json!([
+                file("secret.env", "root", "root", "0400", &[], "/run/app/secret"),
+                file("app.env", "root", "root", "0400", &[], "/run/app"),
+            ]),
+            json!([
+                file("app.env", "root", "root", "0400", &[], "/run/app"),
+                file("secret.env", "root", "root", "0400", &[], "/run/app/a/b/secret"),
+            ]),
+        ] {
+            assert_eq!(refusal(&document(files)), Some(SpecError::NestedPath));
+        }
+
+        // A file's destination that holds `base`.
+        let mut raw = base_document(json!([file(
+            "app.env",
+            "root",
+            "root",
+            "0400",
+            &[],
+            "/var/lib/proton-pass-secrets"
+        )]));
+        raw["base"] = json!("/var/lib/proton-pass-secrets/sets");
+        assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath));
+
+        // A file's destination that holds `pending`: installing it would have
+        // to replace the directory the pending file lives in.
+        let mut raw = base_document(json!([file("app.env", "root", "root", "0400", &[], "/var/lib")]));
+        raw["base"] = json!("/var/lib/proton-pass-secrets");
+        raw["pending"] = json!("/var/lib/proton-pass-secrets/pending-restarts");
+        assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath));
+
+        // A file's destination that holds `manifest`.
+        let mut raw = base_document(json!([file(
+            "app.env",
+            "root",
+            "root",
+            "0400",
+            &[],
+            "/nix/store/manifest"
+        )]));
+        raw["manifest"] = json!("/nix/store/manifest/files");
+        assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath));
+
+        // `pending` that holds `base`, and `manifest` that holds `base`.
+        for field in ["pending", "manifest"] {
+            let mut raw = base_document(json!([]));
+            raw["base"] = json!("/nix/store/base/sets");
+            raw[field] = json!("/nix/store/base");
+            assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath), "for {field}");
+        }
+
+        // `pending` that holds `manifest`, and `manifest` that holds `pending`.
+        let mut raw = base_document(json!([]));
+        raw["pending"] = json!("/nix/store/pending");
+        raw["manifest"] = json!("/nix/store/pending/manifest");
+        assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath));
+
+        let mut raw = base_document(json!([]));
+        raw["manifest"] = json!("/nix/store/pending");
+        raw["pending"] = json!("/nix/store/pending/restarts");
+        assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath));
+
+        // `pending` and `manifest` that hold a file's destination.
+        for field in ["pending", "manifest"] {
+            let mut raw = base_document(json!([file(
+                "app.env",
+                "root",
+                "root",
+                "0400",
+                &[],
+                "/nix/store/holder/inner"
+            )]));
+            raw[field] = json!("/nix/store/holder");
+            assert_eq!(parse(&raw.to_string()).err(), Some(SpecError::NestedPath), "for {field}");
+        }
+    }
+
+    #[test]
+    fn a_destination_that_merely_shares_a_prefix_is_accepted() {
+        // The rule is about components, not bytes: `/run/app` does not hold
+        // `/run/application`, and `/run/ap` holds neither.
+        let raw = document(json!([
+            file("app.env", "root", "root", "0400", &[], "/run/app"),
+            file("other.env", "root", "root", "0400", &[], "/run/application"),
+            file("third.env", "root", "root", "0400", &[], "/run/ap"),
+        ]));
+        assert!(parse(&raw).is_ok());
+
+        // `base` is the one destination that may hold the others: the module
+        // writes the pending file inside it, and a file may be installed under
+        // it as well.
+        let mut raw = base_document(json!([file(
+            "app.env",
+            "root",
+            "root",
+            "0400",
+            &[],
+            "/var/lib/proton-pass-secrets/sets/app.env"
+        )]));
+        raw["base"] = json!("/var/lib/proton-pass-secrets");
+        raw["pending"] = json!("/var/lib/proton-pass-secrets/pending-restarts");
+        raw["manifest"] = json!("/var/lib/proton-pass-secrets/sets/manifest");
+        assert!(parse(&raw.to_string()).is_ok());
     }
 
     #[test]
@@ -1024,14 +1265,17 @@ mod tests {
 
     #[test]
     fn a_grant_component_that_carries_an_invisible_character_is_refused() {
-        // The Unicode format characters, alone and in every position worth
-        // trying. A component that carries one is not the component an
-        // operator reads: the bidirectional overrides and isolates reorder what
-        // follows them, so a hostile flake could make the grant notice show
-        // something other than what was granted, and the zero-width characters
-        // hide it.
+        // The characters that render as nothing or as something other than
+        // what they are, alone and in every position worth trying. A component
+        // that carries one is not the component an operator reads: the
+        // bidirectional overrides and isolates reorder what follows them, so a
+        // hostile flake could make the grant notice show something other than
+        // what was granted, the zero-width characters hide it, and a variation
+        // selector or a filler makes two different grants look like one — or
+        // one look like nothing at all.
         for hostile in [
             "\u{ad}",     // SOFT HYPHEN
+            "\u{34f}",    // COMBINING GRAPHEME JOINER
             "\u{600}",    // ARABIC NUMBER SIGN
             "\u{605}",    // ARABIC NUMBER MARK BELOW
             "\u{61c}",    // ARABIC LETTER MARK
@@ -1040,6 +1284,10 @@ mod tests {
             "\u{890}",    // ARABIC POUND MARK ABOVE
             "\u{891}",    // ARABIC PIASTRE MARK ABOVE
             "\u{8e2}",    // ARABIC DISPUTED END OF AYAH
+            "\u{115f}",   // HANGUL CHOSEONG FILLER
+            "\u{1160}",   // HANGUL JUNGSEONG FILLER
+            "\u{17b4}",   // KHMER VOWEL INHERENT AQ
+            "\u{17b5}",   // KHMER VOWEL INHERENT AA
             "\u{180e}",   // MONGOLIAN VOWEL SEPARATOR
             "\u{200b}",   // ZERO WIDTH SPACE
             "\u{200c}",   // ZERO WIDTH NON-JOINER
@@ -1063,7 +1311,12 @@ mod tests {
             "\u{2069}",   // POP DIRECTIONAL ISOLATE
             "\u{206a}",   // INHIBIT SYMMETRIC SWAPPING
             "\u{206f}",   // NOMINAL DIGIT SHAPES
+            "\u{2800}",   // BRAILLE PATTERN BLANK
+            "\u{3164}",   // HANGUL FILLER
+            "\u{fe00}",   // VARIATION SELECTOR-1
+            "\u{fe0f}",   // VARIATION SELECTOR-16
             "\u{feff}",   // ZERO WIDTH NO-BREAK SPACE
+            "\u{ffa0}",   // HALFWIDTH HANGUL FILLER
             "\u{fff9}",   // INTERLINEAR ANNOTATION ANCHOR
             "\u{fffb}",   // INTERLINEAR ANNOTATION TERMINATOR
             "\u{110bd}",  // KAITHI NUMBER SIGN
@@ -1077,6 +1330,8 @@ mod tests {
             "\u{e0001}",  // LANGUAGE TAG
             "\u{e0020}",  // TAG SPACE
             "\u{e007f}",  // CANCEL TAG
+            "\u{e0100}",  // VARIATION SELECTOR-17
+            "\u{e01ef}",  // VARIATION SELECTOR-256
         ] {
             for value in [
                 hostile.to_string(),
@@ -1185,6 +1440,25 @@ mod tests {
         raw["files"] = json!([file("app.env", "root", "root", "0400", &[], "/pending")]);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicatePath));
 
+        // Then the nesting of the destinations, which comes after the
+        // duplicates: a document that has both faults is reported as the
+        // duplicate.
+        raw["files"] = json!([
+            good_file("app.env"),
+            file("other.env", "root", "root", "0400", &[], "/run/proton-pass/app.env"),
+            file("holder.env", "root", "root", "0400", &[], "/run/proton-pass"),
+        ]);
+        raw["grants"] = json!([{ "vault": "", "item": "-app" }]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicatePath));
+
+        // A document whose only fault is a nesting is reported as one, and it
+        // is reported before the grant that is wrong as well.
+        raw["files"] = json!([
+            file("app.env", "root", "root", "0400", &[], "/run/app"),
+            file("secret.env", "root", "root", "0400", &[], "/run/app/secret"),
+        ]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::NestedPath));
+
         // And every grant comes last, vault before item.
         raw["files"] = json!([good_file("app.env")]);
         raw["grants"] = json!([{ "vault": "", "item": "-app" }]);
@@ -1241,6 +1515,17 @@ mod tests {
         let error = parse(&raw).unwrap_err();
         assert_eq!(error, SpecError::DuplicatePath);
         assert!(!format!("{error:?}").contains(marker));
+
+        // And so is a nested destination: it repeats neither of the two paths
+        // that nested.
+        let holder = format!("/run/{marker}");
+        let raw = document(json!([
+            file("app.env", "root", "root", "0400", &[], &holder),
+            file("other.env", "root", "root", "0400", &[], &format!("{holder}/inner")),
+        ]));
+        let error = parse(&raw).unwrap_err();
+        assert_eq!(error, SpecError::NestedPath);
+        assert!(!format!("{error:?}").contains(marker));
     }
 
     #[test]
@@ -1260,6 +1545,21 @@ mod tests {
             "grants": [{ "vault": huge, "item": huge }],
         });
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::InvalidSetId));
+
+        // A destination of a hundred thousand components, and another one
+        // inside it. The nesting check walks components and nothing recurses,
+        // so the cost is linear in the document rather than quadratic in the
+        // length of one path.
+        let deep = format!("/{}", vec!["a"; 100_000].join("/"));
+        let deeper = format!("{deep}/b");
+        let raw = document(json!([
+            file("app.env", "root", "root", "0400", &[], &deep),
+            file("other.env", "root", "root", "0400", &[], &deeper),
+        ]));
+        assert_eq!(refusal(&raw), Some(SpecError::NestedPath));
+        // The same deep destination on its own is a document like any other.
+        let raw = document(json!([file("app.env", "root", "root", "0400", &[], &deep)]));
+        assert_eq!(refusal(&raw), None);
 
         // A number that no u32 can hold, and one that no u64 can hold.
         for version in ["4294967296", "18446744073709551616", "1e400", "-0.0", "0.0"] {
