@@ -250,24 +250,24 @@ fn check_path(path: &str) -> Result<(), SpecError> {
 /// Whether a grant component — a vault or an item — is safe to hand to the
 /// CLI as an argument value.
 ///
-/// The module's own extraction of a `pass://` reference already excludes the
-/// empty value, `/`, `{`, `}` and every control character, and those are
-/// excluded here as well. Two more are refused here that the extraction
-/// admits: a leading dash, which an option parser reads as a flag rather than
-/// as a value, and whitespace. Refusing whitespace is stricter than the shell
-/// this replaces, and deliberately so: a grant is written to a file, printed
-/// for the operator and passed as an argument, and one opaque word survives
-/// all three without anyone having to quote it. A vault or an item whose name
-/// carries a space is refused as a result. The classes are the Unicode ones,
-/// so a C1 control and a Unicode separator are refused with the rest.
+/// The module's own extraction of a `pass://` reference excludes the empty
+/// value, `/`, `{`, `}` and every control character, and those are excluded
+/// here as well. One more is refused here that the extraction admits: a
+/// leading dash, which an option parser reads as a flag rather than as a
+/// value.
+///
+/// Whitespace that is not a control character is admitted, because the
+/// extraction admits it and because a Proton Pass item may be named with
+/// spaces: `{{ pass://Work/API Keys/api_key }}` is a reference the current
+/// deployment path resolves. The broker passes each component as one argument
+/// value, so nothing has to quote it. The control class is the Unicode one, so
+/// a C1 control is refused with the rest.
 fn is_grant_component(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
-        && value.chars().all(|character| {
-            !character.is_control()
-                && !character.is_whitespace()
-                && !matches!(character, '/' | '{' | '}')
-        })
+        && value
+            .chars()
+            .all(|character| !character.is_control() && !matches!(character, '/' | '{' | '}'))
 }
 
 #[cfg(test)]
@@ -816,9 +816,6 @@ mod tests {
             "a}b",
             "{",
             "}",
-            "a b",
-            " a",
-            "a ",
             "a\tb",
             "a\nb",
             "a\rb",
@@ -829,9 +826,6 @@ mod tests {
             "a\u{1b}[0m",
             "\u{9b}",
             "a\u{85}b",
-            "a\u{a0}b",
-            "a\u{2028}b",
-            "a\u{2029}b",
         ] {
             assert_eq!(
                 refusal_with_grant(bad, "app"),
@@ -846,8 +840,28 @@ mod tests {
         }
 
         // A component is otherwise opaque: a dash that does not lead, a dot, a
-        // colon and a character outside ASCII are all accepted.
-        for good in ["Personal", "app", "a-b", "a.b", "a_b", "a:b", "0", "caf\u{e9}", "\u{4e2d}\u{6587}"] {
+        // colon, a space and a character outside ASCII are all accepted. A
+        // space is accepted because the module's own extraction accepts it and
+        // a Proton Pass item may be named with spaces.
+        for good in [
+            "Personal",
+            "app",
+            "a-b",
+            "a.b",
+            "a_b",
+            "a:b",
+            "0",
+            "caf\u{e9}",
+            "\u{4e2d}\u{6587}",
+            "My Vault",
+            "API Keys",
+            "a b",
+            " a",
+            "a ",
+            "a\u{a0}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
             assert_eq!(refusal_with_grant(good, "app"), None, "vault {good:?}");
             assert_eq!(refusal_with_grant("Personal", good), None, "item {good:?}");
         }
@@ -918,7 +932,7 @@ mod tests {
 
         let mut raw = base_document(json!([]));
         raw["base"] = json!(format!("/{marker}\u{0}"));
-        raw["grants"] = json!([{ "vault": format!("{marker} "), "item": "app" }]);
+        raw["grants"] = json!([{ "vault": format!("-{marker}"), "item": "app" }]);
         let error = parse(&raw.to_string()).unwrap_err();
         assert_eq!(error, SpecError::InvalidPath);
         assert!(!format!("{error:?}").contains(marker));

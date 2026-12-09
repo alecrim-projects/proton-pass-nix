@@ -45,7 +45,9 @@ grep -o
 grep -P
 sed -E
 sed -r
-awk"
+awk
+pgrep
+--grep"
 
 rust_banned="regex::
 Regex

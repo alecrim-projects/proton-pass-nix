@@ -10,4 +10,5 @@
 !src
 !src/**
 !tests
+tests/*
 !tests/nixpkgs.nix
