@@ -486,9 +486,9 @@ itself, because it necessarily carries the banned spellings as data.
   launcher path. A hard link into the output fails in the Nix build sandbox, so
   each launcher has to be a copy of the binary. A copy adds about 586 KB to what
   a target has to fetch; the `proton-pass-nix` binary built at this revision is
-  586,480 bytes. After store optimisation the copies share one inode, so they add
-  nothing on disk. `package.nix` builds the two binaries and no launchers, so no
-  such copy exists in the tree yet.
+  586,480 bytes. On a store with auto-optimisation enabled the copies share one
+  inode and add nothing on disk; on a store without it they do not. `package.nix`
+  builds the two binaries and no launchers, so no such copy exists in the tree yet.
 - **The runner image builds its entrypoint without a Nix sandbox.**
   `runner/Dockerfile` builds the crate's `runner-entrypoint` binary inside a
   stage that starts from the pinned Nix image, through `package.nix` with
