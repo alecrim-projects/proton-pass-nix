@@ -27,7 +27,7 @@ an intention look the same on the page otherwise.
 | Publish rule | implemented in the test supervisors only | `tests/record/supervisor.sh`, `tests/isolation/supervisor.sh` |
 | Record suite | present: 36 checks, container and virtual machine | `tests/record.nix`, `tests/record/` |
 | Isolation suite | present: 317 checks, container and virtual machine | `tests/isolation.nix`, `tests/isolation/` |
-| Runtime entry point | two binaries; seven operations with a fixed argument grammar; every operation refuses to run, exit code 70 | `src/main.rs`, `src/bin/runner-entrypoint.rs` |
+| Runtime entry point | one multi-call binary (`proton-pass-nix`) plus `runner-entrypoint`; `--version` exits 0; six operations have a fixed argument grammar, `deploy` accepts any arguments; every operation exits 70 | `src/main.rs`, `src/bin/runner-entrypoint.rs` |
 
 The four pure modules exist and are unit-tested, and the crate builds two
 binaries: `proton-pass-nix` and `runner-entrypoint`. No runtime operation is
@@ -312,15 +312,22 @@ in the unit's `ReadWritePaths`, because the Proton Pass CLI stand-in records
 itself there under the renderer's own uid, and the renderer's own report and the
 frame stream land there too. Those files show what a well behaved run leaves
 behind and they catch an accident — a token in an argument vector, the hand-over
-of another value — but a renderer that forged them outright would be caught by
-the record and by the artefact, not by those files. The supervisor's publish
-rule asks for both halves: the self-report has to say that the entry check
-allowed the run, that exactly one frame was emitted and that the CLI stand-in
-was started with the token in its environment and not in its argument vector,
-and the record has to say that the collector ran as uid 0 and that the main
-process exited normally with status zero, with a successful unit result, an
-empty `Job` and no restart. A forged self-report could satisfy the first half.
-It cannot satisfy the second.
+of another value. A renderer that simply exits zero produces a genuinely clean
+record — collector uid 0, result success, exit code exited, status 0, empty
+`Job`, no restart — and it holds the real token on standard input, so it can
+compute the digest the supervisor compares and write every one of those files
+itself. The record therefore proves abnormal termination (a signal, a non-zero
+exit, a timeout, an external stop, a restart), which cannot be forged, and it
+does not prove that the renderer behaved. The supervisor's publish rule asks
+for both halves: the self-report has to say that the entry check allowed the
+run, that exactly one frame was emitted and that the CLI stand-in was started
+with the token in its environment and not in its argument vector, and the
+record has to say that the collector ran as uid 0 and that the main process
+exited normally with status zero, with a successful unit result, an empty
+`Job` and no restart. A forged self-report could satisfy the first half; it
+cannot be stopped by the record. The entry check is a guard for a trusted
+renderer in a misconfigured unit, not a guard against a hostile renderer; the
+real defence is that the renderer binary is trusted code from the flake.
 
 What bounds the self-report is what the supervisor does with it:
 
@@ -670,7 +677,8 @@ data.
   launcher path. A hard link into the output fails in the Nix build sandbox, so
   each launcher has to be a copy of the binary. A copy adds about 586 KB to what
   a target has to fetch; the `proton-pass-nix` binary built at this revision is
-  586,480 bytes. On a store with auto-optimisation enabled the copies share one
+  586,480 bytes on aarch64-linux (the size differs on x86_64-linux). On a store
+  with auto-optimisation enabled the copies share one
   inode and add nothing on disk; on a store without it they do not. `package.nix`
   builds the two binaries and no launchers, so no such copy exists in the tree yet.
 - **The runner image builds the source the flake builds, without a Nix sandbox.**
@@ -686,13 +694,15 @@ data.
   sandbox disabled and without build users, because it already runs inside a
   container, where the sandbox has no privileges to set up. The build context is
   an allowlist: `.dockerignore` denies everything and lets back only the
-  manifests, `package.nix`, `src` and `tests/nixpkgs.nix`. Because the allow
-  entry for `src` lets every file under it back in, four patterns placed after
-  the allow entries ignore a stray file there again — a name ending in a tilde,
-  a `.swp`, a `.token` and a `.pat` — and each is anchored with a leading `**/`,
-  because a bare `*.swp` is matched against the whole path and would only
-  exclude a file at the root of the context; the last matching pattern wins, so
-  their position is what makes them effective. Of the build stage's output only
+  manifests, `package.nix`, `tests/nixpkgs.nix` and the crate's own source
+  files under `src` — `src/bin/runner-entrypoint.rs`, `src/frame.rs`,
+  `src/lib.rs`, `src/main.rs`, `src/runner_entrypoint.rs`, `src/spec.rs`,
+  `src/token.rs` and `src/validate.rs` — one entry per file, because the
+  broader `!src/**` re-admission lets an untracked file under `src/` through and
+  changes the source store path. The binary set is fixed as well: `Cargo.toml`
+  declares `autobins = false` (and the same for examples, tests and benches) with
+  explicit `[[bin]]` entries, so an untracked `src/bin/*.rs` is no longer
+  compiled and shipped. Of the build stage's output only
   the entrypoint binary crosses into the final image, which takes its Nix store
   from a stage of its own.
 - **The container variants need Nix's uid range.** The workflow builds the
