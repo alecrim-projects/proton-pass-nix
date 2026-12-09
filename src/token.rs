@@ -118,8 +118,8 @@ impl Token {
 }
 
 /// Whether an id is safe to place in an argv position: opaque, bounded,
-/// non-empty, and free of anything that could be read as an option or a
-/// separator. No syntax is assumed beyond that.
+/// non-empty, and free of anything that could be read as an option, a
+/// separator or a path. No syntax is assumed beyond that.
 pub fn is_safe_pat_id(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_PAT_ID_BYTES {
         return false;
@@ -132,8 +132,62 @@ pub fn is_safe_pat_id(id: &str) -> bool {
     // argument, or reach a terminal as a sequence. The classes are the Unicode
     // ones on purpose: an ASCII-only test lets a C1 control (U+0080 to U+009F,
     // the 8-bit CSI U+009B among them) and a Unicode separator (U+00A0,
-    // U+2028, U+2029) through. Everything else is opaque.
-    id.chars().all(|character| !character.is_control() && !character.is_whitespace())
+    // U+2028, U+2029) through. A format character renders as nothing or
+    // reorders what surrounds it, so it is refused as well. Everything else is
+    // opaque.
+    if !id
+        .chars()
+        .all(|character| {
+            !character.is_control() && !character.is_whitespace() && !is_format_character(character)
+        })
+    {
+        return false;
+    }
+    // A `/` and a `..` are path syntax, not id syntax: an id that may be
+    // joined onto a directory must not be able to name another one, and an id
+    // that carries either is not the opaque value it claims to be.
+    !id.contains('/') && !id.contains("..")
+}
+
+/// Whether a character is a Unicode format character — general category Cf —
+/// or the unassigned code point inside the block that carries them.
+///
+/// These characters render as nothing, or reorder what surrounds them: the
+/// zero-width characters U+200B to U+200F, the bidirectional embeddings and
+/// overrides U+202A to U+202E, the isolates U+2066 to U+2069, the soft hyphen
+/// U+00AD and the byte-order mark U+FEFF among them. A value that carries one
+/// is not the value an operator reads: a terminal, a log line or a notice that
+/// is handed one can show something other than what was asked for, and two
+/// different values can look identical.
+///
+/// The class is written out by hand, one range at a time, and every range is
+/// checked in the tests. It lives here because this module is a leaf: the spec
+/// validator already depends on the character-class validators, so sharing it
+/// in this direction keeps the crate's dependencies one-way.
+pub(crate) fn is_format_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'                    // SOFT HYPHEN
+            | '\u{600}'..='\u{605}' // ARABIC NUMBER SIGN .. ARABIC NUMBER MARK BELOW
+            | '\u{61c}'             // ARABIC LETTER MARK
+            | '\u{6dd}'             // ARABIC END OF AYAH
+            | '\u{70f}'             // SYRIAC ABBREVIATION MARK
+            | '\u{890}'..='\u{891}' // ARABIC POUND MARK ABOVE .. ARABIC PIASTRE MARK ABOVE
+            | '\u{8e2}'             // ARABIC DISPUTED END OF AYAH
+            | '\u{180e}'            // MONGOLIAN VOWEL SEPARATOR
+            | '\u{200b}'..='\u{200f}' // ZERO WIDTH SPACE .. RIGHT-TO-LEFT MARK
+            | '\u{202a}'..='\u{202e}' // LEFT-TO-RIGHT EMBEDDING .. RIGHT-TO-LEFT OVERRIDE
+            | '\u{2060}'..='\u{206f}' // WORD JOINER .. NOMINAL DIGIT SHAPES
+            | '\u{feff}'            // ZERO WIDTH NO-BREAK SPACE
+            | '\u{fff9}'..='\u{fffb}' // INTERLINEAR ANNOTATION ANCHOR .. TERMINATOR
+            | '\u{110bd}'           // KAITHI NUMBER SIGN
+            | '\u{110cd}'           // KAITHI NUMBER SIGN
+            | '\u{13430}'..='\u{1343f}' // EGYPTIAN HIEROGLYPH VERTICAL JOINER .. FORMAT CONTROLS
+            | '\u{1bca0}'..='\u{1bca3}' // SHORTHAND FORMAT LETTER OVERLAP .. UP STEP
+            | '\u{1d173}'..='\u{1d17a}' // MUSICAL SYMBOL BEGIN BEAM .. END PHRASE
+            | '\u{e0001}'           // LANGUAGE TAG
+            | '\u{e0020}'..='\u{e007f}' // TAG SPACE .. CANCEL TAG
+    )
 }
 
 /// Split a value at its single `::`.
@@ -568,15 +622,10 @@ mod tests {
         assert!(is_safe_pat_id("a-b"));
         assert!(is_safe_pat_id("a=b"));
         assert!(is_safe_pat_id("a:b"));
-        assert!(is_safe_pat_id("a/b"));
-        assert!(is_safe_pat_id(".."));
+        assert!(is_safe_pat_id("a.b"));
+        assert!(is_safe_pat_id("."));
         assert!(is_safe_pat_id("\u{e9}"));
         assert!(is_safe_pat_id("\u{4e2d}\u{6587}"));
-        // Not every invisible character is a control character or a separator:
-        // a zero-width space and a byte-order mark are neither, and an opaque
-        // id may carry them.
-        assert!(is_safe_pat_id("a\u{200b}b"));
-        assert!(is_safe_pat_id("\u{feff}"));
         assert!(is_safe_pat_id(&"a".repeat(MAX_PAT_ID_BYTES)));
         assert!(is_safe_pat_id(&"a".repeat(128)));
         // The bound counts bytes.
@@ -620,6 +669,133 @@ mod tests {
             assert!(!is_safe_pat_id(&format!("a{hostile}")), "for {hostile:?}");
             assert!(!is_safe_pat_id(&format!("{hostile}a")), "for {hostile:?}");
             assert!(!is_safe_pat_id(&format!("a{hostile}b")), "for {hostile:?}");
+        }
+    }
+
+    #[test]
+    fn path_syntax_is_not_id_syntax() {
+        // An id may be joined onto a directory, so it must not be able to name
+        // another one: neither a separator nor a parent directory.
+        for hostile in [
+            "/",
+            "a/b",
+            "/a",
+            "a/",
+            "a//b",
+            "..",
+            "../a",
+            "a/..",
+            "../..",
+            "a..b",
+            "a..",
+            "..a",
+            "...",
+        ] {
+            assert!(!is_safe_pat_id(hostile), "for {hostile:?}");
+        }
+        // A single dot is not path syntax: it names the directory the id is
+        // joined onto, and a dot inside an id is an ordinary character.
+        assert!(is_safe_pat_id("."));
+        assert!(is_safe_pat_id("a.b"));
+        assert!(is_safe_pat_id("a.b.c"));
+    }
+
+    #[test]
+    fn an_invisible_character_in_an_id_is_refused() {
+        // The Unicode format characters, alone and in every position worth
+        // trying. A value that carries one is not the value an operator reads:
+        // the bidirectional overrides and isolates reorder what follows them,
+        // and the zero-width characters hide it.
+        for hostile in [
+            "\u{ad}",     // SOFT HYPHEN
+            "\u{600}",    // ARABIC NUMBER SIGN
+            "\u{605}",    // ARABIC NUMBER MARK BELOW
+            "\u{61c}",    // ARABIC LETTER MARK
+            "\u{6dd}",    // ARABIC END OF AYAH
+            "\u{70f}",    // SYRIAC ABBREVIATION MARK
+            "\u{890}",    // ARABIC POUND MARK ABOVE
+            "\u{891}",    // ARABIC PIASTRE MARK ABOVE
+            "\u{8e2}",    // ARABIC DISPUTED END OF AYAH
+            "\u{180e}",   // MONGOLIAN VOWEL SEPARATOR
+            "\u{200b}",   // ZERO WIDTH SPACE
+            "\u{200c}",   // ZERO WIDTH NON-JOINER
+            "\u{200d}",   // ZERO WIDTH JOINER
+            "\u{200e}",   // LEFT-TO-RIGHT MARK
+            "\u{200f}",   // RIGHT-TO-LEFT MARK
+            "\u{202a}",   // LEFT-TO-RIGHT EMBEDDING
+            "\u{202b}",   // RIGHT-TO-LEFT EMBEDDING
+            "\u{202c}",   // POP DIRECTIONAL FORMATTING
+            "\u{202d}",   // LEFT-TO-RIGHT OVERRIDE
+            "\u{202e}",   // RIGHT-TO-LEFT OVERRIDE
+            "\u{2060}",   // WORD JOINER
+            "\u{2061}",   // FUNCTION APPLICATION
+            "\u{2062}",   // INVISIBLE TIMES
+            "\u{2063}",   // INVISIBLE SEPARATOR
+            "\u{2064}",   // INVISIBLE PLUS
+            "\u{2065}",   // the unassigned code point inside the format block
+            "\u{2066}",   // LEFT-TO-RIGHT ISOLATE
+            "\u{2067}",   // RIGHT-TO-LEFT ISOLATE
+            "\u{2068}",   // FIRST STRONG ISOLATE
+            "\u{2069}",   // POP DIRECTIONAL ISOLATE
+            "\u{206a}",   // INHIBIT SYMMETRIC SWAPPING
+            "\u{206f}",   // NOMINAL DIGIT SHAPES
+            "\u{feff}",   // ZERO WIDTH NO-BREAK SPACE
+            "\u{fff9}",   // INTERLINEAR ANNOTATION ANCHOR
+            "\u{fffb}",   // INTERLINEAR ANNOTATION TERMINATOR
+            "\u{110bd}",  // KAITHI NUMBER SIGN
+            "\u{110cd}",  // KAITHI NUMBER SIGN
+            "\u{13430}",  // EGYPTIAN HIEROGLYPH VERTICAL JOINER
+            "\u{1343f}",  // EGYPTIAN HIEROGLYPH END WALLED ENCLOSURE
+            "\u{1bca0}",  // SHORTHAND FORMAT LETTER OVERLAP
+            "\u{1bca3}",  // SHORTHAND FORMAT UP STEP
+            "\u{1d173}",  // MUSICAL SYMBOL BEGIN BEAM
+            "\u{1d17a}",  // MUSICAL SYMBOL END PHRASE
+            "\u{e0001}",  // LANGUAGE TAG
+            "\u{e0020}",  // TAG SPACE
+            "\u{e007f}",  // CANCEL TAG
+        ] {
+            assert!(!is_safe_pat_id(hostile), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("a{hostile}")), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("{hostile}a")), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("a{hostile}b")), "for {hostile:?}");
+        }
+
+        // The whole class, every code point of it, in a short id so that no
+        // length bound can be the reason for a refusal.
+        let mut count = 0usize;
+        for character in '\u{0}'..='\u{10ffff}' {
+            if is_format_character(character) {
+                count += 1;
+                assert!(!is_safe_pat_id(&format!("a{character}b")), "for {character:?}");
+            }
+        }
+        // The size of the ranges written out above: 1 + 6 + 1 + 1 + 1 + 2 + 1 +
+        // 1 + 5 + 5 + 16 + 1 + 3 + 1 + 1 + 16 + 4 + 8 + 1 + 96.
+        assert_eq!(count, 171);
+    }
+
+    #[test]
+    fn the_format_class_is_exactly_the_documented_ranges() {
+        // The first and the last code point of every range are inside it...
+        for inside in [
+            '\u{ad}', '\u{600}', '\u{605}', '\u{61c}', '\u{6dd}', '\u{70f}', '\u{890}', '\u{891}',
+            '\u{8e2}', '\u{180e}', '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}',
+            '\u{206f}', '\u{feff}', '\u{fff9}', '\u{fffb}', '\u{110bd}', '\u{110cd}', '\u{13430}',
+            '\u{1343f}', '\u{1bca0}', '\u{1bca3}', '\u{1d173}', '\u{1d17a}', '\u{e0001}',
+            '\u{e0020}', '\u{e007f}',
+        ] {
+            assert!(is_format_character(inside), "for {inside:?}");
+        }
+        // ...and the code points on either side of every range are not.
+        for outside in [
+            '\u{ac}', '\u{ae}', '\u{5ff}', '\u{606}', '\u{61b}', '\u{61d}', '\u{6dc}', '\u{6de}',
+            '\u{70e}', '\u{710}', '\u{88f}', '\u{892}', '\u{8e1}', '\u{8e3}', '\u{180d}', '\u{180f}',
+            '\u{200a}', '\u{2010}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{2070}', '\u{fefe}',
+            '\u{fff8}', '\u{fffc}', '\u{110bc}', '\u{110be}', '\u{110cc}', '\u{110ce}', '\u{1342f}',
+            '\u{13440}', '\u{1bc9f}', '\u{1bca4}', '\u{1d172}', '\u{1d17b}', '\u{e0000}', '\u{e0002}',
+            '\u{e001f}', '\u{e0080}',
+        ] {
+            assert!(!is_format_character(outside), "for {outside:?}");
         }
     }
 

@@ -11,6 +11,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::token::is_format_character;
 use crate::validate::{is_owner_or_group, is_secret_file_name, is_service_basename, is_set_id};
 
 /// The schema version this build understands.
@@ -78,11 +79,16 @@ pub enum SpecError {
     /// One of the four paths the document carries — `base`, `pending`,
     /// `manifest` or a file's `path` — is the empty string.
     EmptyPath,
-    /// One of those four paths is not absolute, or carries a control
-    /// character, NUL among them.
+    /// One of those four paths is not absolute, carries a control character,
+    /// NUL among them, or has a component that is empty, `.` or `..` — which
+    /// `/` alone, a path with no component at all, fails as well.
     InvalidPath,
-    /// A grant's vault or item is empty, starts with a dash, or carries a
-    /// control character, whitespace, `/`, `{` or `}`.
+    /// Two of those four paths are the same destination: `base`, `pending`,
+    /// `manifest` and every file's `path` are pairwise distinct.
+    DuplicatePath,
+    /// A grant's vault or item is empty, is nothing but spaces, starts with a
+    /// dash, or carries a control character, a Unicode format character,
+    /// whitespace other than the ASCII space, `/`, `{` or `}`.
     InvalidGrant,
 }
 
@@ -103,8 +109,9 @@ pub enum SpecError {
 ///
 /// Only then is the content validated — the set id, the three paths the
 /// generation fixes, every file's name, owner, group, mode, services and path,
-/// the uniqueness of the file names, and every grant's vault and item — and
-/// only a fully validated document is returned.
+/// the uniqueness of the file names, the uniqueness of the destinations, and
+/// every grant's vault and item — and only a fully validated document is
+/// returned.
 pub fn parse(document: &str) -> Result<Spec, SpecError> {
     let probe: VersionProbe = serde_json::from_str(document).map_err(|_| SpecError::NotJson)?;
     if probe.schema != SCHEMA_VERSION {
@@ -187,8 +194,9 @@ fn check_object_positions(value: &Value) -> Result<(), SpecError> {
 
 /// The content checks, in a fixed order: the set id, then the three paths the
 /// generation fixes, then every file in document order — name, owner and
-/// group, mode, services, path — then the uniqueness of the file names, and
-/// finally every grant in document order — vault, then item.
+/// group, mode, services, path — then the uniqueness of the file names, then
+/// the uniqueness of the destinations, and finally every grant in document
+/// order — vault, then item.
 fn validate(spec: &Spec) -> Result<(), SpecError> {
     if !is_set_id(&spec.set_id) {
         return Err(SpecError::InvalidSetId);
@@ -223,6 +231,21 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
         }
     }
 
+    // Every destination is distinct: two entries that resolve to one path would
+    // have the second overwrite the first, and a file whose destination is the
+    // pending file or the manifest would be read as one of them.
+    let mut destinations: HashSet<&str> = HashSet::with_capacity(spec.files.len() + 3);
+    for destination in [&spec.base, &spec.pending, &spec.manifest] {
+        if !destinations.insert(destination.as_str()) {
+            return Err(SpecError::DuplicatePath);
+        }
+    }
+    for file in &spec.files {
+        if !destinations.insert(file.path.as_str()) {
+            return Err(SpecError::DuplicatePath);
+        }
+    }
+
     for grant in &spec.grants {
         if !is_grant_component(&grant.vault) || !is_grant_component(&grant.item) {
             return Err(SpecError::InvalidGrant);
@@ -233,16 +256,27 @@ fn validate(spec: &Spec) -> Result<(), SpecError> {
 }
 
 /// Refuse a path that cannot be used as one: the empty string, a path that is
-/// not absolute, and a path that carries a control character — NUL among them,
-/// which would end a C string long before the path does. Nothing else is
-/// judged: a destination is not a name, and a space or a non-ASCII character
-/// in a directory is the generator's business.
+/// not absolute, a path that carries a control character — NUL among them,
+/// which would end a C string long before the path does — and a path with a
+/// component that names nothing or that resolves somewhere else. The root
+/// alone has no component at all; `//` and a trailing slash carry an empty
+/// one; `.` and `..` resolve to a directory other than the one written, so
+/// `/var/lib/../../etc/shadow` is refused rather than left for the installer
+/// to resolve. Nothing else is judged: a destination is not a name, and a
+/// space or a non-ASCII character in a directory is the generator's business.
 fn check_path(path: &str) -> Result<(), SpecError> {
     if path.is_empty() {
         return Err(SpecError::EmptyPath);
     }
     if !path.starts_with('/') || path.chars().any(char::is_control) {
         return Err(SpecError::InvalidPath);
+    }
+    // The path is absolute, so what precedes the first separator is the root
+    // itself and everything after it has to name something.
+    for component in path.split('/').skip(1) {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(SpecError::InvalidPath);
+        }
     }
     Ok(())
 }
@@ -252,22 +286,43 @@ fn check_path(path: &str) -> Result<(), SpecError> {
 ///
 /// The module's own extraction of a `pass://` reference excludes the empty
 /// value, `/`, `{`, `}` and every control character, and those are excluded
-/// here as well. One more is refused here that the extraction admits: a
+/// here as well. Three more are refused here that the extraction admits: a
 /// leading dash, which an option parser reads as a flag rather than as a
-/// value.
+/// value; every whitespace character other than the ASCII space; and the
+/// Unicode format characters.
 ///
-/// Whitespace that is not a control character is admitted, because the
-/// extraction admits it and because a Proton Pass item may be named with
-/// spaces: `{{ pass://Work/API Keys/api_key }}` is a reference the current
-/// deployment path resolves. The broker passes each component as one argument
-/// value, so nothing has to quote it. The control class is the Unicode one, so
-/// a C1 control is refused with the rest.
+/// The ASCII space is admitted because the extraction admits it and because a
+/// Proton Pass item may be named with spaces: `{{ pass://Work/API Keys/api_key }}`
+/// is a reference the current deployment path resolves. The broker passes each
+/// component as one argument value, so nothing has to quote it. Every other
+/// whitespace is refused — the separators U+00A0, U+2028 and U+2029 among
+/// them, which a notice that checks only `is_control()` would print as
+/// ordinary text while a terminal breaks a line there. The format characters
+/// are refused because they render as nothing or reorder what surrounds them,
+/// the bidirectional overrides U+202A to U+202E and the isolates U+2066 to
+/// U+2069 among them, so a hostile flake could otherwise make the operator's
+/// grant notice show something other than what was granted. A component made
+/// of nothing but spaces names nothing. The control class is the Unicode one,
+/// so a C1 control is refused with the rest.
 fn is_grant_component(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
-        && value
-            .chars()
-            .all(|character| !character.is_control() && !matches!(character, '/' | '{' | '}'))
+        && value.chars().all(is_grant_character)
+        && value.chars().any(|character| character != ' ')
+}
+
+/// Whether one character of a grant component is admitted.
+fn is_grant_character(character: char) -> bool {
+    if character.is_control() || is_format_character(character) {
+        return false;
+    }
+    if matches!(character, '/' | '{' | '}') {
+        return false;
+    }
+    // The ASCII space is the one whitespace a Proton Pass item may be named
+    // with; every other whitespace is refused, whether or not it is a control
+    // character.
+    character == ' ' || !character.is_whitespace()
 }
 
 #[cfg(test)]
@@ -644,9 +699,70 @@ mod tests {
         let raw = document(json!([good_file("app.env"), other]));
         assert_eq!(refusal(&raw), Some(SpecError::DuplicateFile));
 
-        // A name that differs only in case is a different name.
-        let raw = document(json!([good_file("app.env"), good_file("App.env")]));
+        // A name that differs only in case is a different name, and its
+        // destination has to differ as well: two files that share a destination
+        // are refused by the check that follows this one.
+        let other = file("App.env", "root", "root", "0400", &["app"], "/run/proton-pass/App.env");
+        let raw = document(json!([good_file("app.env"), other]));
         assert!(parse(&raw).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_destination_is_refused() {
+        // The three paths the generation fixes are distinct from one another.
+        for (field, value) in [
+            ("pending", "/nix/store/base"),
+            ("manifest", "/nix/store/base"),
+            ("manifest", "/nix/store/pending"),
+        ] {
+            assert_eq!(
+                refusal_with_path(field, value),
+                Some(SpecError::DuplicatePath),
+                "for {field} {value:?}"
+            );
+        }
+        // All three at once is the same refusal.
+        let mut raw = base_document(json!([]));
+        raw["pending"] = json!("/nix/store/base");
+        raw["manifest"] = json!("/nix/store/base");
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicatePath));
+
+        // And each of them is distinct from every file's destination.
+        for destination in ["/nix/store/base", "/nix/store/pending", "/nix/store/manifest"] {
+            let raw = document(json!([file("app.env", "root", "root", "0400", &[], destination)]));
+            assert_eq!(refusal(&raw), Some(SpecError::DuplicatePath), "for {destination:?}");
+        }
+
+        // Two files that resolve to one destination, whatever their names,
+        // owners, modes and services.
+        let raw = document(json!([
+            good_file("app.env"),
+            file("other.env", "app", "users", "0640", &["a@1"], "/run/proton-pass/app.env"),
+        ]));
+        assert_eq!(refusal(&raw), Some(SpecError::DuplicatePath));
+
+        // Three files, the first and the third sharing a destination.
+        let raw = document(json!([
+            good_file("app.env"),
+            file("second.env", "root", "root", "0400", &[], "/run/proton-pass/second.env"),
+            file("third.env", "root", "root", "0400", &[], "/run/proton-pass/app.env"),
+        ]));
+        assert_eq!(refusal(&raw), Some(SpecError::DuplicatePath));
+
+        // A destination that differs only in case is a different destination.
+        let raw = document(json!([
+            good_file("app.env"),
+            file("other.env", "root", "root", "0400", &[], "/run/proton-pass/App.env"),
+        ]));
+        assert!(parse(&raw).is_ok());
+
+        // The same path written twice with a component that resolves to itself
+        // is one destination, and such a path is refused before this check.
+        let raw = document(json!([
+            good_file("app.env"),
+            file("other.env", "root", "root", "0400", &[], "/run/proton-pass/./app.env"),
+        ]));
+        assert_eq!(refusal(&raw), Some(SpecError::InvalidPath));
     }
 
     #[test]
@@ -773,6 +889,20 @@ mod tests {
             "/base\t",          // TAB
             "/base\u{85}",      // a C1 control: the next line
             "/base\u{9b}[0m",   // a C1 control: the 8-bit CSI
+            "/",                // the root alone: no component at all
+            "//",               // an empty component
+            "///",              // empty components
+            "/base//x",         // an empty component
+            "/base/",           // a trailing slash
+            "/base//",          // a trailing empty component
+            "/.",               // a component that names this directory
+            "/..",              // a component that names the parent
+            "/base/.",
+            "/base/..",
+            "/base/./x",
+            "/base/../base",
+            "/base/..//x",
+            "/var/lib/../../etc/shadow", // what the installer would resolve
         ] {
             for field in ["base", "pending", "manifest"] {
                 assert_eq!(
@@ -788,14 +918,18 @@ mod tests {
             );
         }
 
-        // A path is not a name: a space, a dot and a character outside ASCII
-        // are not judged here.
+        // A path is not a name: a space, a dot inside a component and a
+        // character outside ASCII are not judged here. Every one of these is
+        // distinct from the three paths the generation fixes, which the
+        // document carries by default.
         for good in [
             "/base",
-            "/nix/store/base",
+            "/nix/store/other",
             "/run/proton-pass/my app.env",
             "/run/caf\u{e9}.env",
-            "/",
+            "/run/proton-pass/.hidden",
+            "/a..b",
+            "/a/..b/..c",
         ] {
             for field in ["base", "pending", "manifest"] {
                 assert_eq!(refusal_with_path(field, good), None, "for {field} {good:?}");
@@ -826,6 +960,24 @@ mod tests {
             "a\u{1b}[0m",
             "\u{9b}",
             "a\u{85}b",
+            // Every whitespace that is not the ASCII space, separators
+            // included: a notice that checks only for control characters would
+            // print these as ordinary text.
+            "a\u{b}b",    // LINE TABULATION
+            "a\u{c}b",    // FORM FEED
+            "a\u{a0}b",   // NO-BREAK SPACE
+            "\u{a0}",     // NO-BREAK SPACE alone
+            "a\u{1680}b", // OGHAM SPACE MARK
+            "a\u{2000}b", // EN QUAD
+            "a\u{2003}b", // EM SPACE
+            "a\u{200a}b", // HAIR SPACE
+            "a\u{2028}b", // LINE SEPARATOR
+            "a\u{2029}b", // PARAGRAPH SEPARATOR
+            "\u{2028}",   // LINE SEPARATOR alone
+            "\u{2029}",   // PARAGRAPH SEPARATOR alone
+            "a\u{202f}b", // NARROW NO-BREAK SPACE
+            "a\u{205f}b", // MEDIUM MATHEMATICAL SPACE
+            "a\u{3000}b", // IDEOGRAPHIC SPACE
         ] {
             assert_eq!(
                 refusal_with_grant(bad, "app"),
@@ -858,9 +1010,7 @@ mod tests {
             "a b",
             " a",
             "a ",
-            "a\u{a0}b",
-            "a\u{2028}b",
-            "a\u{2029}b",
+            "My V\u{e0}ult",
         ] {
             assert_eq!(refusal_with_grant(good, "app"), None, "vault {good:?}");
             assert_eq!(refusal_with_grant("Personal", good), None, "item {good:?}");
@@ -870,6 +1020,119 @@ mod tests {
         let mut raw = base_document(json!([]));
         raw["grants"] = json!([]);
         assert!(parse(&raw.to_string()).is_ok());
+    }
+
+    #[test]
+    fn a_grant_component_that_carries_an_invisible_character_is_refused() {
+        // The Unicode format characters, alone and in every position worth
+        // trying. A component that carries one is not the component an
+        // operator reads: the bidirectional overrides and isolates reorder what
+        // follows them, so a hostile flake could make the grant notice show
+        // something other than what was granted, and the zero-width characters
+        // hide it.
+        for hostile in [
+            "\u{ad}",     // SOFT HYPHEN
+            "\u{600}",    // ARABIC NUMBER SIGN
+            "\u{605}",    // ARABIC NUMBER MARK BELOW
+            "\u{61c}",    // ARABIC LETTER MARK
+            "\u{6dd}",    // ARABIC END OF AYAH
+            "\u{70f}",    // SYRIAC ABBREVIATION MARK
+            "\u{890}",    // ARABIC POUND MARK ABOVE
+            "\u{891}",    // ARABIC PIASTRE MARK ABOVE
+            "\u{8e2}",    // ARABIC DISPUTED END OF AYAH
+            "\u{180e}",   // MONGOLIAN VOWEL SEPARATOR
+            "\u{200b}",   // ZERO WIDTH SPACE
+            "\u{200c}",   // ZERO WIDTH NON-JOINER
+            "\u{200d}",   // ZERO WIDTH JOINER
+            "\u{200e}",   // LEFT-TO-RIGHT MARK
+            "\u{200f}",   // RIGHT-TO-LEFT MARK
+            "\u{202a}",   // LEFT-TO-RIGHT EMBEDDING
+            "\u{202b}",   // RIGHT-TO-LEFT EMBEDDING
+            "\u{202c}",   // POP DIRECTIONAL FORMATTING
+            "\u{202d}",   // LEFT-TO-RIGHT OVERRIDE
+            "\u{202e}",   // RIGHT-TO-LEFT OVERRIDE
+            "\u{2060}",   // WORD JOINER
+            "\u{2061}",   // FUNCTION APPLICATION
+            "\u{2062}",   // INVISIBLE TIMES
+            "\u{2063}",   // INVISIBLE SEPARATOR
+            "\u{2064}",   // INVISIBLE PLUS
+            "\u{2065}",   // the unassigned code point inside the format block
+            "\u{2066}",   // LEFT-TO-RIGHT ISOLATE
+            "\u{2067}",   // RIGHT-TO-LEFT ISOLATE
+            "\u{2068}",   // FIRST STRONG ISOLATE
+            "\u{2069}",   // POP DIRECTIONAL ISOLATE
+            "\u{206a}",   // INHIBIT SYMMETRIC SWAPPING
+            "\u{206f}",   // NOMINAL DIGIT SHAPES
+            "\u{feff}",   // ZERO WIDTH NO-BREAK SPACE
+            "\u{fff9}",   // INTERLINEAR ANNOTATION ANCHOR
+            "\u{fffb}",   // INTERLINEAR ANNOTATION TERMINATOR
+            "\u{110bd}",  // KAITHI NUMBER SIGN
+            "\u{110cd}",  // KAITHI NUMBER SIGN
+            "\u{13430}",  // EGYPTIAN HIEROGLYPH VERTICAL JOINER
+            "\u{1343f}",  // EGYPTIAN HIEROGLYPH END WALLED ENCLOSURE
+            "\u{1bca0}",  // SHORTHAND FORMAT LETTER OVERLAP
+            "\u{1bca3}",  // SHORTHAND FORMAT UP STEP
+            "\u{1d173}",  // MUSICAL SYMBOL BEGIN BEAM
+            "\u{1d17a}",  // MUSICAL SYMBOL END PHRASE
+            "\u{e0001}",  // LANGUAGE TAG
+            "\u{e0020}",  // TAG SPACE
+            "\u{e007f}",  // CANCEL TAG
+        ] {
+            for value in [
+                hostile.to_string(),
+                format!("a{hostile}"),
+                format!("{hostile}a"),
+                format!("a{hostile}b"),
+            ] {
+                assert_eq!(
+                    refusal_with_grant(&value, "app"),
+                    Some(SpecError::InvalidGrant),
+                    "vault {value:?}"
+                );
+                assert_eq!(
+                    refusal_with_grant("Personal", &value),
+                    Some(SpecError::InvalidGrant),
+                    "item {value:?}"
+                );
+            }
+        }
+
+        // The whole class, every code point of it, in a component short enough
+        // that nothing else can be the reason for a refusal.
+        for character in '\u{0}'..='\u{10ffff}' {
+            if is_format_character(character) {
+                let value = format!("a{character}b");
+                assert_eq!(
+                    refusal_with_grant(&value, "app"),
+                    Some(SpecError::InvalidGrant),
+                    "vault {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_grant_component_made_of_spaces_names_nothing() {
+        for blank in [" ", "  ", "   ", "        "] {
+            assert_eq!(
+                refusal_with_grant(blank, "app"),
+                Some(SpecError::InvalidGrant),
+                "vault {blank:?}"
+            );
+            assert_eq!(
+                refusal_with_grant("Personal", blank),
+                Some(SpecError::InvalidGrant),
+                "item {blank:?}"
+            );
+        }
+
+        // A space is admitted in every position as long as the component names
+        // something as well: the module's own extraction admits it, and a
+        // Proton Pass item may be named with spaces.
+        for spaced in [" a", "a ", " a ", "a b", "a  b", "My Vault", "API Keys", " a b "] {
+            assert_eq!(refusal_with_grant(spaced, "app"), None, "vault {spaced:?}");
+            assert_eq!(refusal_with_grant("Personal", spaced), None, "item {spaced:?}");
+        }
     }
 
     #[test]
@@ -907,6 +1170,20 @@ mod tests {
         // A file that is individually valid is checked for uniqueness next.
         raw["files"] = json!([good_file("app.env"), good_file("app.env")]);
         assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicateFile));
+
+        // Then the destinations, which come after the names: two files with one
+        // destination and a grant that is wrong are reported as the
+        // destination.
+        raw["files"] = json!([
+            good_file("app.env"),
+            file("other.env", "root", "root", "0400", &[], "/run/proton-pass/app.env"),
+        ]);
+        raw["grants"] = json!([{ "vault": "", "item": "-app" }]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicatePath));
+        // The same document with one destination among the three the
+        // generation fixes.
+        raw["files"] = json!([file("app.env", "root", "root", "0400", &[], "/pending")]);
+        assert_eq!(refusal(&raw.to_string()), Some(SpecError::DuplicatePath));
 
         // And every grant comes last, vault before item.
         raw["files"] = json!([good_file("app.env")]);
@@ -952,6 +1229,17 @@ mod tests {
         )]));
         let error = parse(&raw).unwrap_err();
         assert_eq!(error, SpecError::InvalidName);
+        assert!(!format!("{error:?}").contains(marker));
+
+        // A duplicate destination is a fixed variant as well, and it repeats
+        // neither of the two paths that collided.
+        let destination = format!("/run/{marker}.env");
+        let raw = document(json!([
+            file("app.env", "root", "root", "0400", &[], &destination),
+            file("other.env", "root", "root", "0400", &[], &destination),
+        ]));
+        let error = parse(&raw).unwrap_err();
+        assert_eq!(error, SpecError::DuplicatePath);
         assert!(!format!("{error:?}").contains(marker));
     }
 
