@@ -26,7 +26,7 @@ an intention look the same on the page otherwise.
 | Verdict record written by the unit's `ExecStopPost` | implemented as a test stand-in | `tests/record/collect.sh`, `tests/isolation/collect.sh` |
 | Publish rule | implemented in the test supervisors only | `tests/record/supervisor.sh`, `tests/isolation/supervisor.sh` |
 | Record suite | present: 36 checks, container and virtual machine | `tests/record.nix`, `tests/record/` |
-| Isolation suite | present: 163 checks, container and virtual machine | `tests/isolation.nix`, `tests/isolation/` |
+| Isolation suite | present: 317 checks, container and virtual machine | `tests/isolation.nix`, `tests/isolation/` |
 | Runtime entry point | two binaries; seven operations with a fixed argument grammar; every operation refuses to run, exit code 70 | `src/main.rs`, `src/bin/runner-entrypoint.rs` |
 
 The four pure modules exist and are unit-tested, and the crate builds two
@@ -239,7 +239,12 @@ virtual machine test through `lib.isolationTest` and as a container test through
 `lib.containerIsolationTest`; CI runs the virtual machine on x86-64 and the
 container on ARM64, for the same reason as the record suite. Its fixtures are
 `tests/isolation/renderer.sh`, `pass-cli.sh`, `issuer.sh`, `collect.sh` and
-`supervisor.sh`, and it makes 163 checks over nine scenarios.
+`supervisor.sh`, and it makes 317 checks over fifteen scenarios. The container
+and the virtual machine run the same test script, so both make the same 317
+checks. The six scenarios the suite gained are three new worlds, each run twice:
+with the mask in place and with the mask dropped. They are a mask below a
+mode-`0700` ancestor that belongs to the issuer identity, a real submount
+buried under a masked ancestor, and a masked path that contains a space.
 
 The renderer stand-in runs a trusted entry check immediately before it reads the
 token from standard input, and it records the offset of file descriptor 0 before
@@ -257,20 +262,92 @@ nothing. The check refuses unless all of the following hold:
 - every canary behind a required mask is unreadable. The supervisor has already
   proved that root and an ordinary unprivileged account can read it, so a
   refusal here is masking and not file permissions;
-- the most specific mount covering each canary, at or above it, is a mask: a
-  tmpfs, not the root mount, carrying `ro`, whose mount point has mode `0000`.
-  The file-system type alone is refused, because a host whose root is a tmpfs
-  answers tmpfs for an unmasked path, and so does a writable
-  `TemporaryFileSystem`.
+- the mount the kernel resolves for each canary — the visible mount at or above
+  it — is a mask: a tmpfs that is not the root mount, read-only, whose mount
+  point has mode `0000`. The file-system type alone is refused, because a host
+  whose root is a tmpfs answers tmpfs for an unmasked path, and so does a
+  writable `TemporaryFileSystem`.
 
-The supervisor decides from evidence the renderer cannot forge. Its verdict comes
-from the record the unit's `ExecStopPost` collector wrote into a root-owned
-`0700` directory (`tests/isolation/collect.sh`), never from a unit property read
+  The visible mount is not the longest mount point in the table. The table
+  lists every mount of the namespace, including the ones a later mount buried,
+  and the mount point field escapes a space, a tab, a newline and a backslash
+  as three octal digits — `\040`, `\011`, `\012` and `\134` — so an escaped
+  mount point never matches the path it covers. The check therefore reads
+  `mount_id` and `parent_id`, unescapes the mount point of every line from left
+  to right, and walks the tree from the root of the namespace: at each step it
+  enters the child whose mount point is the path or an ancestor of it, and
+  among siblings the shortest mount point wins, because a deeper sibling can
+  only have been mounted before the shallower one and is buried under it. An
+  overmount of the same mount point is a child of the mount it covers, so the
+  walk reaches it and stops on the newest one. Every mount that covers the path
+  and that the walk did not enter is recorded as hidden, and the longest of
+  them is named, so a buried mount shows in the evidence instead of being the
+  answer.
+
+  Read-only is an or: the mount options carry `ro`, or the superblock options
+  do. Section 7 says why a mask may carry the flag in only one of the two
+  lists, and what the suite pins.
+
+  The mode of the mount point is read with `stat`, which needs every ancestor
+  of the masked path to be traversable. It is not in the documented production
+  layout: the issuer home is mode `0700` and belongs to the issuer identity,
+  and `ProtectHome=yes` does the same for anything under `/home`. When `stat`
+  fails with `EACCES` the mode is not read at all — the report records the mode
+  as `unknown` and records that the read was denied — and the mask is proved
+  from the mount table alone: not the root mount, a tmpfs, read-only. The check
+  does not refuse a working mask for a permission the process does not hold.
+  The consequence is the one to weigh: when the renderer cannot stat the
+  covering mount point the mode evidence is absent, and the mount table is the
+  whole proof.
+
+What the renderer cannot forge is the record and the published artefact, and
+they are what the verdict rests on. The record is the one the unit's
+`ExecStopPost` collector wrote into a root-owned `0700` directory
+(`tests/isolation/collect.sh`), and it is read rather than a unit property read
 after the unit is collected; the property reads that remain are labelled
-diagnostics and feed no decision. It also parses the Proton Pass CLI stand-in's
-own evidence: that the token was set in its environment, that the uid and gid it
-recorded are the renderer's effective ids, and that the token is absent from the
-argument vector it recorded.
+diagnostics and feed no decision. The artefact is written by the supervisor into
+a directory of its own, which the renderer cannot write. Everything in the
+output directory is a cooperative self-report: that directory is mode `1777` and
+in the unit's `ReadWritePaths`, because the Proton Pass CLI stand-in records
+itself there under the renderer's own uid, and the renderer's own report and the
+frame stream land there too. Those files show what a well behaved run leaves
+behind and they catch an accident — a token in an argument vector, the hand-over
+of another value — but a renderer that forged them outright would be caught by
+the record and by the artefact, not by those files. The supervisor's publish
+rule asks for both halves: the self-report has to say that the entry check
+allowed the run, that exactly one frame was emitted and that the CLI stand-in
+was started with the token in its environment and not in its argument vector,
+and the record has to say that the collector ran as uid 0 and that the main
+process exited normally with status zero, with a successful unit result, an
+empty `Job` and no restart. A forged self-report could satisfy the first half.
+It cannot satisfy the second.
+
+What bounds the self-report is what the supervisor does with it:
+
+- every key copied out of the renderer's report is prefixed with `renderer_`,
+  so a line the renderer writes can never take the place of a field the
+  supervisor computed;
+- a key that appears twice is not evidence, because the last line would win and
+  the first would be invisible: the supervisor counts the duplicates in the
+  record and in the CLI stand-in's record and accepts neither when it finds one,
+  and the test's own parser marks every duplicate key of the supervisor's report
+  and fails the scenario;
+- the CLI stand-in records its argument vector hex encoded, so a newline inside
+  an argument can neither forge a key of that record nor hide a leaked token
+  from a scan of the whole file;
+- it records a digest of the token value it was handed, and the supervisor
+  compares that digest with the digest of the value it wrote, so a hand-over of
+  another value is caught;
+- the whole of that record is scanned for the token value before any single
+  line of it is read, so a record that carries the token anywhere is not
+  evidence of a clean hand-over, whatever its keys say;
+- and every regular file the renderer can leave behind in the output directory
+  is scanned for the token value.
+
+Every one of these holds in every scenario the suite runs, and none of them is
+provoked: no scenario makes the renderer forge the output directory. What the
+suite establishes is that a well behaved run is clean and that the guards would
+notice a leak, not that a hostile renderer is stopped by them.
 
 | Scenario | Variant | What it demonstrates |
 | --- | --- | --- |
@@ -283,6 +360,24 @@ argument vector it recorded.
 | `first-deploy-concurrent` | `concurrent` | A canary created while the renderer is alive, in a namespace of its own, stays hidden. |
 | `nested-concurrent` | `nested` | A path created below a masked directory while the renderer is alive is covered by the ancestor mask and needs no mount of its own. |
 | `mask-defeated` | `recreate` | A masked path deleted and recreated while the renderer is alive becomes readable and the check refuses; the other mask still holds. |
+| `private-ancestor` | `private-ancestor` | A mask below a mode-`0700` ancestor that belongs to the issuer identity, so the renderer cannot traverse the ancestor and cannot stat the mount point of the mask. The mode is unknown and the read is recorded as denied; the mask is proved from the mount table alone, the canary behind it is hidden, and the run is published. |
+| `unmasked-ancestor` | `private-ancestor-unmasked` | The same world with that one mask dropped. The canary test cannot refuse, because the path is unreadable to the renderer anyway; the mount evidence is what refuses, and the refusal names it. The other mask still holds. |
+| `submount-buried` | `submount` | A bind mount of a host directory appears below a masked ancestor while the renderer is alive, after the namespace of the unit is set up, and it reaches that namespace. The mount table keeps a line for it; the walk does not enter it, names it as the hidden mount, and the check passes. |
+| `unmasked-submount` | `submount-nomasks` | The same world with every mask dropped. The visible mount is the submount itself, which is not a tmpfs, and the check refuses. |
+| `space-path` | `space` | A masked path that contains a space, quoted in the unit's `InaccessiblePaths`. The mount point is unescaped before it is compared, the canary is covered by the mask at the path with the space, and the run is published. |
+| `unmasked-space` | `space-nomasks` | The same world with every mask dropped. The canary is readable and no mask covers it. |
+
+The submount scenario creates its mount after the namespace of the unit exists. A
+mount that was already in place when that namespace was built is a different
+case, and no scenario exercises it. The systemd the tests pin answers it in the
+unit's own namespace: before it overmounts an inaccessible path it tries to
+unmount everything below that path, and it ignores the result of that attempt.
+A mount that predates the unit is therefore normally gone rather than buried,
+which is why the scenario has to create its own. The check answers the buried
+case as well, by construction — the walk does not enter a mount that a later
+mount covers, and reports it as hidden — but that path is only pinned for a
+mount created while the renderer is alive, and the unmount below the mask is
+best effort.
 
 What the suite does not establish is listed in section 6: the renderer, the
 issuer and the CLI are stand-ins, the issuer side is a second dynamic unit rather
@@ -305,6 +400,9 @@ handed them. The test pins:
 - the argument vector handed to the configuration step is exact, for a
   repository scope that names no runner group and for an organisation scope that
   names a dedicated one;
+- a runner name and labels of their own are handed over unchanged, and an empty
+  name or label variable counts as unset, so the default name and the default
+  labels are used;
 - an organisation scope without a dedicated group, the reserved default group in
   any letter case, an unusable group name, an unusable URL and a missing or blank
   token are all refused, and a refused registration starts neither step;
@@ -317,17 +415,26 @@ handed them. The test pins:
 - the image still carries a working runner and a working Nix for the non-root
   user.
 
-Two refusals are not reachable from the image test and are pinned by the crate's
-own unit tests instead: an environment value that is not valid UTF-8 —
-`RUNNER_URL`, `RUNNER_GROUP` or `NIX_CONFIG` — is refused rather than read as
-unset, and a token line that carries a NUL is refused rather than handed to a
-child.
+A token line that carries a NUL is refused by the entrypoint itself, and the
+image test reaches that refusal: a shell variable and an argument can carry no
+NUL, so the line is piped straight into the container, `docker run --interactive`
+hands standard input over untouched, and the test asserts the exit status 1, the
+token diagnostic on standard error, and that neither step ran.
+
+One refusal is still not reachable from the image test and is pinned by the
+crate's own unit tests instead: an environment value that is not valid UTF-8 is
+refused rather than read as unset. The variables that refuse it are `RUNNER_URL`,
+`RUNNER_GROUP`, `NIX_CONFIG`, `RUNNER_NAME` and `RUNNER_LABELS`. The name and the
+labels are refused before the token is read, so no token is consumed for a
+registration that will not happen; a label that cannot be read decides which
+workflow jobs schedule onto the runner, so replacing it with the default would
+register a runner nobody asked for.
 
 ### The validators, the spec and the token
 
 The crate's pure modules — the validators, the spec, the frame protocol and the
 token — are unit-tested, and the package build runs those tests: at this
-revision 95 library tests and 3 tests in the runtime entry point pass. They pin
+revision 103 library tests and 3 tests in the runtime entry point pass. They pin
 the following, and nothing in the module calls any of it yet.
 
 **Character classes** (`src/validate.rs`). Every class is checked by hand, one
@@ -357,13 +464,29 @@ object; and the typed document, which refuses an unknown field, a duplicate key
 at any depth, a missing field and a wrong scalar type. Content is then validated
 in a fixed order — the set id, the three paths the generation fixes, each file's
 name, owner and group, mode, services and path, the uniqueness of the file
-names, and every grant. Only four modes are accepted: `0400`, `0440`, `0600` and
-`0640`. A path must be absolute and free of control characters, NUL among them.
-A grant component refuses the empty value, a leading dash, `/`, `{`, `}` and any
-control character — the Unicode class, so a C1 control is refused with the rest —
-and admits spaces, because the module's own extraction of a `pass://` reference
-admits them and a Proton Pass item may be named with spaces. No refusal carries a
-value from the document, except the schema version number.
+names, the uniqueness of the destinations, and every grant. Only four modes are
+accepted: `0400`, `0440`, `0600` and `0640`. A path must be absolute, free of
+control characters — NUL among them, and the Unicode class, so a C1 control is
+refused with the rest — and must have no component that is empty, `.` or `..`,
+which also refuses the root path alone, a doubled slash and a trailing slash:
+`/var/lib/../../etc/shadow` is refused here rather than left for the installer
+to resolve, and the empty path has a variant of its own. `base`, `pending`,
+`manifest` and every file's `path` must be pairwise distinct, which has its own
+error variant too: two entries that resolve to one destination would let the
+second overwrite the first, and a file whose destination is the pending file or
+the manifest would be read as one of them. A grant component admits the ASCII
+space and refuses every other whitespace character — the separators U+00A0,
+U+2028 and U+2029 among them, which a notice that checks only for control
+characters would print as ordinary text — refuses a component made of nothing
+but spaces, and refuses the Unicode format characters in addition to the empty
+value, a leading dash, `/`, `{`, `}` and any control character. That format
+class is the invisible and bidirectional-control one — the zero-width
+characters, the embeddings, the overrides and the isolates, the soft hyphen and
+the byte-order mark among them — so a hostile flake cannot make the operator's
+grant notice show something other than what was granted. The space is admitted
+because the module's own extraction of a `pass://` reference admits it and a
+Proton Pass item may be named with spaces. No refusal carries a value from the
+document, except the schema version number.
 
 **The token and the id** (`src/token.rs`). A token is at most 1024 bytes, carries
 at most one assignment prefix, exactly one `::`, the `pst_` tag and exactly 64
@@ -372,15 +495,25 @@ the right of the separator is unpadded URL-safe base64 whose trailing bits are
 canonical, so a key that decodes to the same bytes as its canonical form while
 being a different string is refused. An id that may reach an argument vector is
 non-empty, at most 128 bytes, does not start with a dash, and carries no Unicode
-control character and no Unicode whitespace — the Unicode classes on purpose, so
-a C1 control and a Unicode separator are refused with their ASCII counterparts.
-The token type has no debug output, and no error variant carries input.
+control character, no Unicode whitespace and no Unicode format character — the
+Unicode classes on purpose, so a C1 control, a Unicode separator and an
+invisible or bidirectional-control character are refused with their ASCII
+counterparts. An id also refuses any `/` and any `..` sequence: an id that may be
+joined onto a directory must not be able to name another one, and a single dot
+is not path syntax and stays an ordinary character. The format class is the one
+the grant validator refuses as well; it is written out by hand in this module,
+so that the crate's dependencies stay one-way. The token type has no debug
+output, and no error variant carries input.
 
 ### The no-regex lint
 
-`tests/no-regex.sh` runs as a derivation through `lib.noRegexCheck` and in CI. It
-walks every file of the tree and classifies it by name, or by its first bytes
-when the name says nothing:
+`tests/no-regex.sh` runs as a derivation through `lib.noRegexCheck` and in CI.
+Its source set is the whole tree minus the four paths that are not repository
+content — `.git`, `.codegraph`, `target` and `.direnv` — as an exclusion
+fileset, and the checker's own walk skips the same four, so a local run and the
+build read the same files and a new top-level file or directory is scanned
+without having to be listed. Each file is classified by name, or by its first
+bytes when the name says nothing:
 
 - Nix files: the built-in string match, the built-in string split, the option
   type that validates against a pattern and the library's match function — and
@@ -396,17 +529,37 @@ when the name says nothing:
 - The crate manifests, `Cargo.toml` and `Cargo.lock`: any line carrying the
   engine's name, which is how a dependency on it would appear.
 
-Every occurrence of the search tool's name followed by a space is checked in Nix
-and shell files, not only the first one on a line, and each has to be a
-fixed-string search (`grep -F`). A line that is only a comment is skipped — the
-openers it recognises are the shell's, the two slash forms, a leading star, the
-block-comment opener and a leading double dash — except in the manifests, where
-nothing is skipped. A line that carries the exemption marker `no-regex-ok` is
-counted as a marker instead of a violation. The backlog is a ratchet: each
-listed file must keep at least one violation, so it can only shrink, and a file
-that has become clean has to leave it. With `--release` the check fails on any
-violation, any marker and any non-empty backlog. The checker is exempt from
-itself, because it necessarily carries the banned spellings as data.
+The comment rule is per language and never borrows an opener from another one. A
+shell file skips only a line whose first non-blank character is `#`. A Nix file
+skips `#` and a line that is a whole `/* … */` comment with nothing but blanks
+after the closing delimiter. A Rust file skips `//` and such a whole-line block
+comment. A leading double dash and a leading star open no comment in any of
+them — in this tree `--` and `*` open nothing, `//` is an attribute-set merge in
+Nix and a path in shell, and `/*` is a dereference in Rust — and the manifests
+skip nothing at all, so a line of a manifest is always read as content.
+
+Every occurrence of the search tool's name is checked in Nix and shell files,
+not only the first one on a line. An occurrence counts as an invocation when the
+name is followed by a space, by a tab or by a closing quote; an occurrence
+preceded by a word character is a reference such as a package attribute, and the
+scan carries on with the next one on the line. The remainder of the line is cut
+at the earliest command or comment separator — a pipe, a semicolon, an
+ampersand, a closing parenthesis, a backquote or a hash — so a fixed-string flag
+that belongs to another command, to a trailing comment or to the pattern itself
+cannot vouch for the invocation. What is left is tokenised, and only its leading
+option tokens are read: the scan knows which options consume a value and skips
+that value, so a pattern that happens to spell the fixed-string flag is not read
+as an option. An invocation of the search tool has to carry the fixed-string flag
+in its short or its long spelling; the short options that select an engine are
+banned alone and inside a combined cluster, and so are the long option
+spellings. The same option scan is applied to the stream editor, which has to
+carry none of the banned options. A line that carries the exemption marker
+`no-regex-ok` is counted as a marker instead of a violation. The backlog is a
+ratchet: each listed file must keep at least one violation, so it can only
+shrink, and a file that has become clean has to leave it. With `--release` the
+check fails on any violation, any marker and any non-empty backlog. The checker
+is exempt from itself, because it necessarily carries the banned spellings as
+data.
 
 ## 6. What is not claimed
 
@@ -446,6 +599,26 @@ itself, because it necessarily carries the banned spellings as data.
   no scenario drives either: in every run the suite makes, the four uids are one
   value, and no unit it starts sets a `TemporaryFileSystem`. Both refusals are
   therefore established by reading the check, not by a test.
+- **No scenario makes the renderer forge the output directory.** The guards on
+  the self-report — the prefixed keys, the refusal of a duplicate key, the
+  hex-encoded argument vector, the digest of the token, the scan of the whole
+  CLI record and the scan of every file in the output directory — hold in every
+  run and are provoked by none. What a forged self-report cannot satisfy is the
+  record; the record directory is pinned by the record suite's `forge` scenario,
+  and the output directory is not pinned by anything.
+- **The guard on the issuer's gid and the digest of the token are asserted, not
+  provoked.** No scenario gives the renderer a gid equal to the issuer's — the
+  one scenario that runs without a unit picks an id that avoids the issuer's uid
+  and its gid — and no scenario makes the renderer hand the CLI stand-in a
+  different value from the one the supervisor wrote.
+- **The mount-table fallback accepts a mask whose mount-point mode it could not
+  read.** When `stat` on the covering mount point fails with `EACCES`, the mode
+  evidence is absent and the mount table is the whole proof. The
+  `private-ancestor` scenario pins that the check passes in exactly that state;
+  nothing pins what the mode would have been.
+- **No scenario pins a mask whose only read-only evidence is in the superblock
+  options.** The check accepts `ro` from either option list, and every scenario
+  that asserts a mask asserts `ro` in the mount options.
 - **The real renderer has no entry check at all.** The entry check exists in the
   isolation suite's stand-in renderer. The renderer that ships, in `module.nix`,
   runs as root in the installer's process tree and checks nothing.
@@ -481,6 +654,17 @@ itself, because it necessarily carries the banned spellings as data.
   creates them for that reason. systemd also recommends combining these settings
   with dropping `CAP_SYS_ADMIN`, which the unit does by emptying the capability
   bounding set.
+- **A mask carries read-only in its mount options, not in its superblock.**
+  systemd does not mount a fresh file system for `InaccessiblePaths`: it
+  bind-mounts a pre-created inode from `/run/systemd/inaccessible`, chosen by
+  the type of the path it covers, and then turns the read-only flag on for that
+  mount alone. The file-system type the check then sees is the type of the
+  runtime directory the inode comes from, which is a tmpfs on the systems the
+  suite runs on. The superblock stays read-write, so a check that demanded `ro`
+  in the superblock options would refuse the mask systemd actually sets up; the
+  entry check reads read-only from the mount options or from the superblock
+  options, whichever carries it. What the suite pins for the masks it creates is
+  `ro` in the mount options and mode `0000` on the mount point.
 - **Per-operation launchers would be copies.** The runtime takes the operation
   from the launcher's name, so each of the seven operations needs its own
   launcher path. A hard link into the output fails in the Nix build sandbox, so
@@ -489,14 +673,26 @@ itself, because it necessarily carries the banned spellings as data.
   586,480 bytes. On a store with auto-optimisation enabled the copies share one
   inode and add nothing on disk; on a store without it they do not. `package.nix`
   builds the two binaries and no launchers, so no such copy exists in the tree yet.
-- **The runner image builds its entrypoint without a Nix sandbox.**
+- **The runner image builds the source the flake builds, without a Nix sandbox.**
   `runner/Dockerfile` builds the crate's `runner-entrypoint` binary inside a
   stage that starts from the pinned Nix image, through `package.nix` with
-  `pkgsStatic`, and it runs that build with the Nix sandbox disabled and without
-  build users, because the build already runs inside a container, where the
-  sandbox has no privileges to set up. The build context is an allowlist:
-  `.dockerignore` denies everything and lets back only the manifests,
-  `package.nix`, `src` and `tests/nixpkgs.nix`. Of the build stage's output only
+  `pkgsStatic`, and it hands that package the same fileset the flake hands it —
+  a union of `Cargo.toml`, `Cargo.lock` and `src` — so the source the image
+  builds is the source the flake builds. The files the stage also holds,
+  `package.nix` and `tests/nixpkgs.nix`, stay out of it: passing the whole stage
+  directory would give the source a store path the flake does not give, and
+  would put a tests directory in Cargo's crate root, where Cargo would look for
+  integration tests the fileset does not carry. The build runs with the Nix
+  sandbox disabled and without build users, because it already runs inside a
+  container, where the sandbox has no privileges to set up. The build context is
+  an allowlist: `.dockerignore` denies everything and lets back only the
+  manifests, `package.nix`, `src` and `tests/nixpkgs.nix`. Because the allow
+  entry for `src` lets every file under it back in, four patterns placed after
+  the allow entries ignore a stray file there again — a name ending in a tilde,
+  a `.swp`, a `.token` and a `.pat` — and each is anchored with a leading `**/`,
+  because a bare `*.swp` is matched against the whole path and would only
+  exclude a file at the root of the context; the last matching pattern wins, so
+  their position is what makes them effective. Of the build stage's output only
   the entrypoint binary crosses into the final image, which takes its Nix store
   from a stage of its own.
 - **The container variants need Nix's uid range.** The workflow builds the
