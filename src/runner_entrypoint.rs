@@ -11,8 +11,8 @@
 //! every diagnostic is a fixed string.
 //!
 //! An environment value that is not valid UTF-8 is refused with a fixed
-//! diagnostic: `RUNNER_URL`, `RUNNER_GROUP` and `NIX_CONFIG` are never read as
-//! if they were not set.
+//! diagnostic: `RUNNER_URL`, `RUNNER_GROUP`, `NIX_CONFIG`, `RUNNER_NAME` and
+//! `RUNNER_LABELS` are never read as if they were not set.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -135,6 +135,10 @@ enum Refusal {
     Scope(ScopeError),
     /// `NIX_CONFIG` is set to bytes that are not valid UTF-8.
     NixConfig,
+    /// `RUNNER_NAME` is set to bytes that are not valid UTF-8.
+    RunnerName,
+    /// `RUNNER_LABELS` is set to bytes that are not valid UTF-8.
+    RunnerLabels,
 }
 
 impl Refusal {
@@ -144,6 +148,8 @@ impl Refusal {
         match self {
             Refusal::Scope(error) => error.message(),
             Refusal::NixConfig => "Set NIX_CONFIG to UTF-8 text, or leave it unset",
+            Refusal::RunnerName => "Set RUNNER_NAME to UTF-8 text, or leave it unset",
+            Refusal::RunnerLabels => "Set RUNNER_LABELS to UTF-8 text, or leave it unset",
         }
     }
 }
@@ -333,6 +339,33 @@ fn settings(
     Ok(Settings { scope, url: url.to_string(), nix_config: nix_config(current, kvm_usable) })
 }
 
+/// The runner name and the labels the configuration step is given, or the
+/// refusal of a variable that is set to bytes which are not valid UTF-8.
+///
+/// Neither variable is read as if it were not set. `RUNNER_LABELS` decides
+/// which workflow jobs schedule onto this runner, so a value that cannot be
+/// read must never be replaced by the default labels: the runner would
+/// register as a runner nobody asked for and would pick up jobs it was not
+/// meant to pick up. `RUNNER_NAME` identifies the registration in the same way,
+/// so it is refused the same way.
+fn identity(
+    name: &Variable,
+    labels: &Variable,
+    hostname: &str,
+) -> Result<(String, String), Refusal> {
+    let name = match name {
+        Variable::Text(value) => runner_name(Some(value.as_str()), hostname),
+        Variable::Unset => runner_name(None, hostname),
+        Variable::NotUnicode => return Err(Refusal::RunnerName),
+    };
+    let labels = match labels {
+        Variable::Text(value) => runner_labels(Some(value.as_str())),
+        Variable::Unset => runner_labels(None),
+        Variable::NotUnicode => return Err(Refusal::RunnerLabels),
+    };
+    Ok((name, labels))
+}
+
 /// Read one line of standard input as a registration token.
 ///
 /// The line ends at the first newline or at end of file, whichever comes
@@ -419,8 +452,21 @@ pub fn run() -> ExitCode {
     let url = Variable::read("RUNNER_URL");
     let group = Variable::read("RUNNER_GROUP");
     let nix = Variable::read("NIX_CONFIG");
+    let configured_name = Variable::read("RUNNER_NAME");
+    let configured_labels = Variable::read("RUNNER_LABELS");
     let settings = match settings(&url, &group, &nix, kvm_is_usable()) {
         Ok(settings) => settings,
+        Err(refusal) => {
+            eprintln!("{}", refusal.message());
+            return ExitCode::from(REFUSED);
+        }
+    };
+    // The name and the labels are refused before the token is read: a runner
+    // that cannot be given the name or the labels it was asked for must not
+    // register at all, and no token is consumed for a registration that will
+    // not happen.
+    let (name, labels) = match identity(&configured_name, &configured_labels, &hostname()) {
+        Ok(identity) => identity,
         Err(refusal) => {
             eprintln!("{}", refusal.message());
             return ExitCode::from(REFUSED);
@@ -434,11 +480,6 @@ pub fn run() -> ExitCode {
             return ExitCode::from(REFUSED);
         }
     };
-
-    // A name or a label that is unset, empty or not text falls back to the
-    // default: neither selects a registration scope, so neither is refused.
-    let name = runner_name(env::var("RUNNER_NAME").ok().as_deref(), &hostname());
-    let labels = runner_labels(env::var("RUNNER_LABELS").ok().as_deref());
 
     // The runner reads and clears ACTIONS_RUNNER_INPUT_TOKEN, which keeps the
     // token out of process arguments. It is set on this child only.
@@ -793,6 +834,50 @@ mod tests {
     }
 
     #[test]
+    fn a_name_or_label_variable_that_is_not_utf8_is_refused_instead_of_counting_as_unset() {
+        // A label that cannot be read decides nothing: replacing it with the
+        // default would let the runner pick up jobs it was not meant to pick up.
+        assert_eq!(
+            identity(&Variable::Unset, &Variable::NotUnicode, "host").err(),
+            Some(Refusal::RunnerLabels)
+        );
+        assert_eq!(
+            identity(&Variable::NotUnicode, &Variable::Unset, "host").err(),
+            Some(Refusal::RunnerName)
+        );
+        // Both unreadable: the name is refused first, and the refusal never
+        // carries the value.
+        assert_eq!(
+            identity(&Variable::NotUnicode, &Variable::NotUnicode, "host").err(),
+            Some(Refusal::RunnerName)
+        );
+    }
+
+    #[test]
+    fn identity_reads_the_name_and_the_labels_when_they_hold_text() {
+        assert_eq!(
+            identity(
+                &Variable::Text("test-runner".to_string()),
+                &Variable::Text("custom,labels".to_string()),
+                "host"
+            ),
+            Ok(("test-runner".to_string(), "custom,labels".to_string()))
+        );
+
+        // An unset variable counts as unset, and so does an empty one.
+        let default = Ok(("proton-pass-nix-host".to_string(), DEFAULT_LABELS.to_string()));
+        assert_eq!(identity(&Variable::Unset, &Variable::Unset, "host"), default);
+        assert_eq!(
+            identity(&Variable::Text(String::new()), &Variable::Text(String::new()), "host"),
+            Ok(("proton-pass-nix-host".to_string(), DEFAULT_LABELS.to_string()))
+        );
+        assert_eq!(identity(&Variable::Unset, &Variable::Unset, ""), Ok((
+            "proton-pass-nix-".to_string(),
+            DEFAULT_LABELS.to_string()
+        )));
+    }
+
+    #[test]
     fn a_refusal_keeps_the_diagnostic_of_the_refusal_it_stands_in_for() {
         assert_eq!(
             Refusal::Scope(ScopeError::InvalidUrl).message(),
@@ -807,5 +892,13 @@ mod tests {
             "Set RUNNER_GROUP to the name of a dedicated organization runner group"
         );
         assert_eq!(Refusal::NixConfig.message(), "Set NIX_CONFIG to UTF-8 text, or leave it unset");
+        assert_eq!(
+            Refusal::RunnerName.message(),
+            "Set RUNNER_NAME to UTF-8 text, or leave it unset"
+        );
+        assert_eq!(
+            Refusal::RunnerLabels.message(),
+            "Set RUNNER_LABELS to UTF-8 text, or leave it unset"
+        );
     }
 }

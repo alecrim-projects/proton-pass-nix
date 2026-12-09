@@ -22,10 +22,16 @@ COPY Cargo.toml Cargo.lock package.nix ./
 COPY tests/nixpkgs.nix ./tests/nixpkgs.nix
 COPY src ./src
 
+# `src` is the fileset the flake builds, and not this stage directory. The stage
+# also holds package.nix and tests/nixpkgs.nix, which the crate does not build:
+# passing the whole directory would give the source a store hash the flake does
+# not give, and would put a tests directory in Cargo's crate root, where Cargo
+# would look for integration tests the fileset does not carry.
+#
 # The Nix build runs without its sandbox and without build users: it already
 # runs inside a container, where the sandbox has no privileges to set up.
 RUN set -eu; \
-    build='let pkgs = import ./tests/nixpkgs.nix { }; in pkgs.pkgsStatic.callPackage ./package.nix { src = ./.; }'; \
+    build='let pkgs = import ./tests/nixpkgs.nix { }; in pkgs.pkgsStatic.callPackage ./package.nix { src = pkgs.lib.fileset.toSource { root = ./.; fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ]; }; }'; \
     nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
         --option build-users-group '' \
         build --impure --no-link --print-out-paths --expr "$build" > /entrypoint-path; \

@@ -12,3 +12,13 @@
 !tests
 tests/*
 !tests/nixpkgs.nix
+# The allow entries above let every file under src/ back in, so an untracked
+# editor backup or a token file in that directory would reach the build
+# context. They are ignored again here, after the allow entries, because the
+# last matching pattern wins. Each pattern is anchored with **/: a bare *.swp
+# is matched against the whole path and only excludes a file at the root of the
+# context, not one under src/.
+**/*~
+**/*.swp
+**/*.token
+**/*.pat

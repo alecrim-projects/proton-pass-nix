@@ -163,10 +163,10 @@ expect_children() {
     || fail "$name: the run step was started as a child of the entrypoint"
 }
 
-expect_rejected() {
-  local name="$1" message="$2" input="$3"
-  shift 3
-  run_case "$name" "$input" "$@"
+# The checks every refusal has to satisfy, whatever put the input on standard
+# input.
+expect_refused() {
+  local name="$1" message="$2"
   [ "$(cat "$work/$name.status")" != 0 ] || fail "$name: the entrypoint accepted the input"
   grep -Fq -- "$message" "$work/$name.err" || fail "$name: missing diagnostic '$message'"
   [ ! -e "$work/$name/config.sh.args" ] || fail "$name: config.sh ran"
@@ -174,6 +174,32 @@ expect_rejected() {
   if grep -Fq -- "$token" "$work/$name.out" "$work/$name.err"; then
     fail "$name: the token appears in a diagnostic"
   fi
+}
+
+expect_rejected() {
+  local name="$1" message="$2" input="$3"
+  shift 3
+  run_case "$name" "$input" "$@"
+  expect_refused "$name" "$message"
+}
+
+# The same run, with a token line that carries a NUL byte. A shell variable
+# cannot hold one, and neither can an argument, so the line is piped straight
+# into the container: docker run --interactive hands standard input over
+# untouched, which is why the entrypoint itself has to refuse the line.
+nul_token_case() {
+  local name="$1"
+  shift
+  local dir="$work/$name"
+  mkdir -p "$dir"
+  chmod 0777 "$dir"
+  local status=0
+  printf 'AAAA\0token\n' | docker run --rm --interactive \
+    --volume "$work/stub:/opt/actions-runner/config.sh:ro" \
+    --volume "$work/stub:/opt/actions-runner/run.sh:ro" \
+    --volume "$dir:$records" \
+    "$@" "$image" > "$work/$name.out" 2> "$work/$name.err" || status=$?
+  printf '%s\n' "$status" > "$work/$name.status"
 }
 
 # Repository scope: no runner group argument, default name and labels.
@@ -362,5 +388,11 @@ expect_rejected no-token 'registration token on standard input' '' \
   -e RUNNER_URL=https://github.com/owner/repo
 expect_rejected blank-token 'registration token on standard input' "$newline" \
   -e RUNNER_URL=https://github.com/owner/repo
+
+# A token line that carries a NUL byte is refused by the entrypoint itself: the
+# bytes reach it through standard input, so the refusal is reachable here.
+nul_token_case nul-token -e RUNNER_URL=https://github.com/owner/repo
+expect_status nul-token 1
+expect_refused nul-token 'registration token on standard input'
 
 echo "runner image tests passed"
