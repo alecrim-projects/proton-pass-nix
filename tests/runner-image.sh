@@ -202,6 +202,39 @@ nul_token_case() {
   printf '%s\n' "$status" > "$work/$name.status"
 }
 
+# The same run, with standard input left open on a FIFO that never carries a
+# token line. A refusal of the environment has to happen before the entrypoint
+# reads anything: an entrypoint that waited for a token first would stay here
+# until the holder of the pipe goes away, which is longer than the bound the
+# caller asserts allows.
+open_stdin_refusal_case() {
+  local name="$1"
+  shift
+  local dir="$work/$name"
+  mkdir -p "$dir"
+  chmod 0777 "$dir"
+  mkfifo "$work/$name.fifo"
+  (
+    # Nothing is ever written: the stream stays open and empty.
+    exec 3> "$work/$name.fifo"
+    exec sleep 45
+  ) &
+  local holder=$!
+  local status=0
+  local start=$SECONDS
+  docker run --rm --interactive \
+    --volume "$work/stub:/opt/actions-runner/config.sh:ro" \
+    --volume "$work/stub:/opt/actions-runner/run.sh:ro" \
+    --volume "$dir:$records" \
+    "$@" "$image" < "$work/$name.fifo" > "$work/$name.out" 2> "$work/$name.err" \
+    || status=$?
+  local elapsed=$((SECONDS - start))
+  kill "$holder" > /dev/null 2>&1 || true
+  wait "$holder" > /dev/null 2>&1 || true
+  printf '%s\n' "$status" > "$work/$name.status"
+  printf '%s\n' "$elapsed" > "$work/$name.elapsed"
+}
+
 # Repository scope: no runner group argument, default name and labels.
 run_case repo "$token$newline" -e RUNNER_URL=https://github.com/owner/repo
 expect_status repo 0
@@ -394,5 +427,35 @@ expect_rejected blank-token 'registration token on standard input' "$newline" \
 nul_token_case nul-token -e RUNNER_URL=https://github.com/owner/repo
 expect_status nul-token 1
 expect_refused nul-token 'registration token on standard input'
+
+# A name or a label the configuration step must not be given is refused, and
+# the configuration step never runs.
+expect_rejected name-dash 'Set RUNNER_NAME to visible text that is not an option' \
+  "$token$newline" -e RUNNER_URL=https://github.com/owner/repo -e RUNNER_NAME=--help
+expect_rejected name-control 'Set RUNNER_NAME to visible text that is not an option' \
+  "$token$newline" -e RUNNER_URL=https://github.com/owner/repo \
+  -e "$(printf 'RUNNER_NAME=run\tner')"
+expect_rejected labels-blank 'Set RUNNER_LABELS to visible text that is not an option' \
+  "$token$newline" -e RUNNER_URL=https://github.com/owner/repo -e 'RUNNER_LABELS=   '
+expect_rejected labels-format 'Set RUNNER_LABELS to visible text that is not an option' \
+  "$token$newline" -e RUNNER_URL=https://github.com/owner/repo \
+  -e "$(printf 'RUNNER_LABELS=ci\u200b')"
+
+# The same refusals happen before the registration token is read: standard
+# input stays open and empty here, so an entrypoint that read a token first
+# would wait for a line that never comes.
+open_stdin_refusal_case name-dash-open -e RUNNER_URL=https://github.com/owner/repo \
+  -e RUNNER_NAME=--help
+expect_status name-dash-open 1
+expect_refused name-dash-open 'Set RUNNER_NAME to visible text that is not an option'
+[ "$(cat "$work/name-dash-open.elapsed")" -lt 30 ] \
+  || fail "name-dash-open: the entrypoint waited for a token line before refusing"
+
+open_stdin_refusal_case labels-blank-open -e RUNNER_URL=https://github.com/owner/repo \
+  -e 'RUNNER_LABELS=   '
+expect_status labels-blank-open 1
+expect_refused labels-blank-open 'Set RUNNER_LABELS to visible text that is not an option'
+[ "$(cat "$work/labels-blank-open.elapsed")" -lt 30 ] \
+  || fail "labels-blank-open: the entrypoint waited for a token line before refusing"
 
 echo "runner image tests passed"

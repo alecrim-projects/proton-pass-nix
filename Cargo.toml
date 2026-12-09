@@ -8,6 +8,16 @@ description = "Deployment-time Proton Pass secrets for NixOS"
 homepage = "https://github.com/alecrim-projects/proton-pass-nix"
 publish = false
 
+# The targets below are the only ones that exist. Auto-discovery is switched off
+# for every kind of target, so a file that happens to sit in the source tree —
+# an untracked `src/bin/extra.rs`, an untracked `tests/extra.rs`, a stray example
+# or benchmark — is never compiled and never shipped: the built binary set does
+# not depend on what else is in the tree.
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
 [lib]
 name = "proton_pass_nix"
 path = "src/lib.rs"

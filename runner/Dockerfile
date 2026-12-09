@@ -26,7 +26,9 @@ COPY src ./src
 # also holds package.nix and tests/nixpkgs.nix, which the crate does not build:
 # passing the whole directory would give the source a store hash the flake does
 # not give, and would put a tests directory in Cargo's crate root, where Cargo
-# would look for integration tests the fileset does not carry.
+# would look for integration tests the fileset does not carry. The build context
+# admits the crate's files under `src` one by one, and nothing else, so an
+# untracked file in that directory cannot change this source either.
 #
 # The Nix build runs without its sandbox and without build users: it already
 # runs inside a container, where the sandbox has no privileges to set up.

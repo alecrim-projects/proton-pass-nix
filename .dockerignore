@@ -7,18 +7,21 @@
 !Cargo.toml
 !Cargo.lock
 !package.nix
-!src
-!src/**
+# `src` is admitted file by file, and not as a directory. An untracked file
+# under `src` — an editor backup, a token file, a stray source file — must never
+# reach the build context: it would change the source the image builds relative
+# to the source the flake builds, and a stray `src/bin/*.rs` would be compiled
+# as an extra binary and shipped. A file added to the crate has to be added
+# here too, and a build that misses one fails instead of silently building
+# something else.
+!src/bin/runner-entrypoint.rs
+!src/frame.rs
+!src/lib.rs
+!src/main.rs
+!src/runner_entrypoint.rs
+!src/spec.rs
+!src/token.rs
+!src/validate.rs
 !tests
 tests/*
 !tests/nixpkgs.nix
-# The allow entries above let every file under src/ back in, so an untracked
-# editor backup or a token file in that directory would reach the build
-# context. They are ignored again here, after the allow entries, because the
-# last matching pattern wins. Each pattern is anchored with **/: a bare *.swp
-# is matched against the whole path and only excludes a file at the root of the
-# context, not one under src/.
-**/*~
-**/*.swp
-**/*.token
-**/*.pat

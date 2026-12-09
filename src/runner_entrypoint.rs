@@ -13,6 +13,13 @@
 //! An environment value that is not valid UTF-8 is refused with a fixed
 //! diagnostic: `RUNNER_URL`, `RUNNER_GROUP`, `NIX_CONFIG`, `RUNNER_NAME` and
 //! `RUNNER_LABELS` are never read as if they were not set.
+//!
+//! `RUNNER_NAME` and `RUNNER_LABELS` are refused as well when they are text the
+//! configuration step must not be given: a value that would be read as an
+//! option, a value that carries a control or a format character, and a value
+//! with no graphic character at all. Both are refused before the registration
+//! token is read, so no token is consumed for a registration that cannot
+//! happen.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -139,6 +146,10 @@ enum Refusal {
     RunnerName,
     /// `RUNNER_LABELS` is set to bytes that are not valid UTF-8.
     RunnerLabels,
+    /// The runner name cannot be handed to the configuration step.
+    RunnerNameShape,
+    /// The runner labels cannot be handed to the configuration step.
+    RunnerLabelsShape,
 }
 
 impl Refusal {
@@ -150,6 +161,12 @@ impl Refusal {
             Refusal::NixConfig => "Set NIX_CONFIG to UTF-8 text, or leave it unset",
             Refusal::RunnerName => "Set RUNNER_NAME to UTF-8 text, or leave it unset",
             Refusal::RunnerLabels => "Set RUNNER_LABELS to UTF-8 text, or leave it unset",
+            Refusal::RunnerNameShape => {
+                "Set RUNNER_NAME to visible text that is not an option, or leave it unset"
+            }
+            Refusal::RunnerLabelsShape => {
+                "Set RUNNER_LABELS to visible text that is not an option, or leave it unset"
+            }
         }
     }
 }
@@ -203,6 +220,66 @@ fn is_runner_group(group: &str) -> bool {
     bytes.all(|byte| {
         byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || byte == b'-' || byte == b' '
     })
+}
+
+/// Whether `character` is a Unicode format character, the general category Cf.
+///
+/// A format character has no visible width of its own and can hide or reorder
+/// what surrounds it: a name that carries one is not the name an operator reads
+/// in the runner list. The standard library has no predicate for this category,
+/// so the category is spelled out here, range by range.
+fn is_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whether `character` is a graphic character: a letter, a mark, a number, a
+/// punctuation mark or a symbol. A separator, a control character and a format
+/// character are not graphic.
+fn is_graphic(character: char) -> bool {
+    !character.is_whitespace() && !character.is_control() && !is_format(character)
+}
+
+/// Whether `value` may be handed to the configuration step as a runner name or
+/// as runner labels.
+///
+/// The configuration step reads its arguments as options, so a value that
+/// starts with a dash is refused: it would be read as an option of its own,
+/// after the registration token has already been consumed. A control or a
+/// format character is refused as well, because a name or a label that carries
+/// one is not the name or the label an operator sees. A value with no graphic
+/// character at all is refused instead of replacing the default: a runner that
+/// registers with blank labels picks up the workflow jobs of nobody's choosing.
+fn is_runner_identity(value: &str) -> bool {
+    if value.starts_with('-') {
+        return false;
+    }
+    if value.chars().any(|character| character.is_control() || is_format(character)) {
+        return false;
+    }
+    value.chars().any(is_graphic)
 }
 
 /// Decide the registration scope from `RUNNER_URL` and `RUNNER_GROUP`.
@@ -340,7 +417,8 @@ fn settings(
 }
 
 /// The runner name and the labels the configuration step is given, or the
-/// refusal of a variable that is set to bytes which are not valid UTF-8.
+/// refusal of a variable that is set to bytes which are not valid UTF-8, or of
+/// a value the configuration step must not be given.
 ///
 /// Neither variable is read as if it were not set. `RUNNER_LABELS` decides
 /// which workflow jobs schedule onto this runner, so a value that cannot be
@@ -348,6 +426,14 @@ fn settings(
 /// register as a runner nobody asked for and would pick up jobs it was not
 /// meant to pick up. `RUNNER_NAME` identifies the registration in the same way,
 /// so it is refused the same way.
+///
+/// The value that is checked is the value the configuration step is handed, and
+/// not only the variable: an empty variable is replaced by a default, and the
+/// default name is built from the host name of the container, which the
+/// configuration step has to be able to read as well.
+///
+/// This runs before the registration token is read, so a registration that is
+/// refused here consumes no token at all.
 fn identity(
     name: &Variable,
     labels: &Variable,
@@ -358,11 +444,17 @@ fn identity(
         Variable::Unset => runner_name(None, hostname),
         Variable::NotUnicode => return Err(Refusal::RunnerName),
     };
+    if !is_runner_identity(&name) {
+        return Err(Refusal::RunnerNameShape);
+    }
     let labels = match labels {
         Variable::Text(value) => runner_labels(Some(value.as_str())),
         Variable::Unset => runner_labels(None),
         Variable::NotUnicode => return Err(Refusal::RunnerLabels),
     };
+    if !is_runner_identity(&labels) {
+        return Err(Refusal::RunnerLabelsShape);
+    }
     Ok((name, labels))
 }
 
@@ -464,7 +556,8 @@ pub fn run() -> ExitCode {
     // The name and the labels are refused before the token is read: a runner
     // that cannot be given the name or the labels it was asked for must not
     // register at all, and no token is consumed for a registration that will
-    // not happen.
+    // not happen. That holds for a value that is not text as much as for a
+    // value the configuration step would read as an option.
     let (name, labels) = match identity(&configured_name, &configured_labels, &hostname()) {
         Ok(identity) => identity,
         Err(refusal) => {
@@ -878,6 +971,176 @@ mod tests {
     }
 
     #[test]
+    fn a_name_or_a_label_that_starts_with_a_dash_is_refused() {
+        // The configuration step reads its arguments as options: a value that
+        // starts with a dash is an option of its own, and the registration
+        // token has already been read by then.
+        for value in ["-", "--help", "-flag", "--name", "--url"] {
+            assert_eq!(
+                identity(&Variable::Text(value.to_string()), &Variable::Unset, "host").err(),
+                Some(Refusal::RunnerNameShape),
+                "{value}"
+            );
+            assert_eq!(
+                identity(&Variable::Unset, &Variable::Text(value.to_string()), "host").err(),
+                Some(Refusal::RunnerLabelsShape),
+                "{value}"
+            );
+        }
+        // A dash anywhere else is an ordinary character.
+        assert_eq!(
+            identity(
+                &Variable::Text("run-ner".to_string()),
+                &Variable::Text("ci-1,ci-2".to_string()),
+                "host"
+            ),
+            Ok(("run-ner".to_string(), "ci-1,ci-2".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_name_or_a_label_that_carries_a_control_character_is_refused() {
+        for value in [
+            "run\u{0}ner",
+            "run\u{1}ner",
+            "run\u{7}ner",
+            "run\u{8}ner",
+            "run\tner",
+            "run\nner",
+            "run\rner",
+            "run\u{1b}[1mner",
+            "run\u{7f}ner",
+            "run\u{85}ner",
+            "run\u{9b}ner",
+        ] {
+            assert_eq!(
+                identity(&Variable::Text(value.to_string()), &Variable::Unset, "host").err(),
+                Some(Refusal::RunnerNameShape),
+                "{value:?}"
+            );
+            assert_eq!(
+                identity(&Variable::Unset, &Variable::Text(value.to_string()), "host").err(),
+                Some(Refusal::RunnerLabelsShape),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_label_that_carries_a_format_character_is_refused() {
+        // A format character has no visible width: the name an operator reads
+        // in the runner list is not the name the configuration step was given.
+        for value in [
+            "run\u{ad}ner",
+            "run\u{600}ner",
+            "run\u{61c}ner",
+            "run\u{6dd}ner",
+            "run\u{70f}ner",
+            "run\u{890}ner",
+            "run\u{8e2}ner",
+            "run\u{180e}ner",
+            "run\u{200b}ner",
+            "run\u{200c}ner",
+            "run\u{200d}ner",
+            "run\u{200e}ner",
+            "run\u{200f}ner",
+            "run\u{202a}ner",
+            "run\u{202e}ner",
+            "run\u{2060}ner",
+            "run\u{2066}ner",
+            "run\u{206f}ner",
+            "run\u{feff}ner",
+            "run\u{fff9}ner",
+            "run\u{110bd}ner",
+            "run\u{110cd}ner",
+            "run\u{13430}ner",
+            "run\u{1bca0}ner",
+            "run\u{1d173}ner",
+            "run\u{e0001}ner",
+            "run\u{e0020}ner",
+            "\u{e007f}",
+        ] {
+            assert_eq!(
+                identity(&Variable::Text(value.to_string()), &Variable::Unset, "host").err(),
+                Some(Refusal::RunnerNameShape),
+                "{value:?}"
+            );
+            assert_eq!(
+                identity(&Variable::Unset, &Variable::Text(value.to_string()), "host").err(),
+                Some(Refusal::RunnerLabelsShape),
+                "{value:?}"
+            );
+        }
+        // The ends of the ranges that are spelled out are format characters
+        // too, and the characters around them are not.
+        for character in ['\u{5ff}', '\u{606}', '\u{200a}', '\u{2010}', '\u{2029}', '\u{2065}'] {
+            assert!(!is_format(character), "{character:?}");
+        }
+        for character in ['\u{ad}', '\u{600}', '\u{605}', '\u{200b}', '\u{200f}', '\u{2064}'] {
+            assert!(is_format(character), "{character:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_label_without_a_graphic_character_is_refused() {
+        // A whitespace-only label would replace the default labels with labels
+        // nobody can read, and would decide which workflow jobs schedule onto
+        // this runner.
+        for value in [
+            " ",
+            "   ",
+            "\u{a0}",
+            "\u{1680}",
+            "\u{2000}",
+            "\u{202f}",
+            "\u{205f}",
+            "\u{3000}",
+            " \u{a0} \u{3000}",
+        ] {
+            assert_eq!(
+                identity(&Variable::Text(value.to_string()), &Variable::Unset, "host").err(),
+                Some(Refusal::RunnerNameShape),
+                "{value:?}"
+            );
+            assert_eq!(
+                identity(&Variable::Unset, &Variable::Text(value.to_string()), "host").err(),
+                Some(Refusal::RunnerLabelsShape),
+                "{value:?}"
+            );
+        }
+        // An empty variable still counts as unset: it is the default that is
+        // handed to the configuration step, and the default is visible text.
+        assert_eq!(
+            identity(&Variable::Text(String::new()), &Variable::Text(String::new()), "host"),
+            Ok(("proton-pass-nix-host".to_string(), DEFAULT_LABELS.to_string()))
+        );
+        // A separator among graphic characters is an ordinary character.
+        assert_eq!(
+            identity(
+                &Variable::Text("CI runner 1".to_string()),
+                &Variable::Text("custom, labels".to_string()),
+                "host"
+            ),
+            Ok(("CI runner 1".to_string(), "custom, labels".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_default_name_the_configuration_step_cannot_read_is_refused() {
+        // The default name is built from the host name of the container, so
+        // the value that is checked is the value the configuration step is
+        // handed and not only the variable.
+        assert_eq!(
+            identity(&Variable::Unset, &Variable::Unset, "host\u{200b}").err(),
+            Some(Refusal::RunnerNameShape)
+        );
+        assert_eq!(
+            identity(&Variable::Unset, &Variable::Unset, "host\n").err(),
+            Some(Refusal::RunnerNameShape)
+        );
+    }
+
+    #[test]
     fn a_refusal_keeps_the_diagnostic_of_the_refusal_it_stands_in_for() {
         assert_eq!(
             Refusal::Scope(ScopeError::InvalidUrl).message(),
@@ -899,6 +1162,14 @@ mod tests {
         assert_eq!(
             Refusal::RunnerLabels.message(),
             "Set RUNNER_LABELS to UTF-8 text, or leave it unset"
+        );
+        assert_eq!(
+            Refusal::RunnerNameShape.message(),
+            "Set RUNNER_NAME to visible text that is not an option, or leave it unset"
+        );
+        assert_eq!(
+            Refusal::RunnerLabelsShape.message(),
+            "Set RUNNER_LABELS to visible text that is not an option, or leave it unset"
         );
     }
 }
