@@ -20,15 +20,36 @@
 #     0644 inside a 0755 directory and the supervisor has already proved that
 #     root and an ordinary unprivileged user can read it, so a refusal here is
 #     masking and not file permissions;
-#   * the most specific mount covering each canary, at or above it, is an
-#     inaccessible mask: a tmpfs that is not the root mount, mounted read-only,
-#     with mode 0000 on its mount point. The file system type alone proves
-#     nothing: on a host whose root is a tmpfs the covering mount of an
-#     unmasked path is / itself, and a writable TemporaryFileSystem= is a
-#     tmpfs too. The source string of an inaccessible directory differs
-#     between environments, so it is never read, and a mount at the exact
-#     canary path is never required, because a nested mask materialises only
-#     the outer mount.
+#   * the mount the kernel resolves for each canary -- the visible mount at or
+#     above it -- is an inaccessible mask: a tmpfs that is not the root mount
+#     and that is read-only, with mode 0000 on its mount point. The file system
+#     type alone proves nothing: on a host whose root is a tmpfs the covering
+#     mount of an unmasked path is / itself, and a writable
+#     TemporaryFileSystem= is a tmpfs too. The source string of an inaccessible
+#     directory differs between environments, so it is never read, and a mount
+#     at the exact canary path is never required, because a nested mask
+#     materialises only the outer mount.
+#
+# Two properties of the mount table make the naive "longest mount point that is
+# the path or an ancestor of it" answer wrong, so the covering mount is
+# resolved from the mount tree instead:
+#
+#   * the table lists every mount of the namespace, including the ones a later
+#     mount buried. A volume mounted at a subdirectory keeps its line when
+#     systemd overmounts the ancestor with InaccessiblePaths=, and the buried
+#     child is not what the kernel resolves for the path;
+#   * the mount point field escapes a space, a tab, a newline and a backslash
+#     as \040, \011, \012 and \134, and a required path may contain a space, so
+#     an escaped mount point never matches the path it covers.
+#
+# The mode of the mount point is read with stat, which needs every ancestor of
+# the masked path to be traversable. It is not, in the documented production
+# layout: the issuer home is mode 0700 and belongs to another account, and
+# ProtectHome=yes does the same for anything under /home. When stat therefore
+# fails with EACCES the mode is not read at all and the mask is proved from the
+# mount table alone -- the read-only mount option, the superblock options, the
+# file system type and the fact that the mount is not the root mount -- so a
+# working mask is never refused for a permission this process does not have.
 #
 # Usage:
 #   ppn-iso-render --report FILE --out DIR --issuer-uid N --issuer-gid N
@@ -117,55 +138,218 @@ canary_readable() {
   fi
 }
 
-# The most specific mount covering a path, at or above it: the longest mount
-# point that is the path itself or one of its ancestors. The mount options are
-# the field after the mount point and the file system type is the field after
-# the " - " separator of the mountinfo line.
-cover_mp=
-cover_fstype=
-cover_opts=
-cover_mount() {
-  target=$1
-  cover_mp=
-  cover_fstype=
-  cover_opts=
-  best=-1
+# ---- the mount table ----------------------------------------------------
+# Read once, after the supervisor has finished creating what it creates while
+# this process is alive: the namespace of this process does not change while it
+# runs, and every canary is checked against the same table.
+mi_id=()
+mi_parent=()
+mi_mp=()
+mi_opts=()
+mi_fstype=()
+mi_sbopts=()
+mi_root=
+
+# The mount point field escapes four characters as three octal digits. The
+# sequences are consumed left to right, so a backslash that is itself part of
+# the path, encoded as \134, cannot be mistaken for the start of another
+# sequence.
+unescaped=
+unescape_mp() { # value
+  unescaped=
+  rest=$1
+  while :; do
+    case "$rest" in
+      *\\*) : ;;
+      *) break ;;
+    esac
+    head_part=${rest%%\\*}
+    rest=${rest#*\\}
+    piece="\\"
+    take=0
+    case "${rest:0:3}" in
+      040) piece=' '; take=3 ;;
+      011) piece=$'\t'; take=3 ;;
+      012) piece=$'\n'; take=3 ;;
+      134) piece="\\"; take=3 ;;
+    esac
+    rest=${rest:take}
+    unescaped=$unescaped$head_part$piece
+  done
+  unescaped=$unescaped$rest
+}
+
+read_mountinfo() {
+  mi_id=()
+  mi_parent=()
+  mi_mp=()
+  mi_opts=()
+  mi_fstype=()
+  mi_sbopts=()
   while IFS= read -r line; do
     rest=$line
+    mi_id+=("${rest%% *}")
+    rest=${rest#* }
+    mi_parent+=("${rest%% *}")
     rest=${rest#* }
     rest=${rest#* }
     rest=${rest#* }
+    raw_mp=${rest%% *}
     rest=${rest#* }
-    mp=${rest%% *}
+    mi_opts+=("${rest%% *}")
     rest=${rest#* }
-    opts=${rest%% *}
-    rest=${rest#* }
-    case "$mp" in
-      /) match=1 ;;
-      *)
-        case "$target" in
-          "$mp" | "$mp"/*) match=1 ;;
-          *) match=0 ;;
-        esac
-        ;;
+    # Everything after the " - " separator is the file system type, the mount
+    # source and the superblock options. A line with no optional field starts
+    # with the separator itself, so the separator is stripped either way.
+    case "$rest" in
+      '- '*) after=${rest#- } ;;
+      *) after=${rest#* - } ;;
     esac
-    if [ "$match" = 1 ]; then
-      len=${#mp}
-      if [ "$len" -ge "$best" ]; then
-        best=$len
-        cover_mp=$mp
-        cover_opts=$opts
-        after=${rest#* - }
-        cover_fstype=${after%% *}
-      fi
-    fi
+    mi_fstype+=("${after%% *}")
+    after=${after#* }
+    after=${after#* }
+    mi_sbopts+=("${after%% *}")
+    unescape_mp "$raw_mp"
+    mi_mp+=("$unescaped")
   done < /proc/self/mountinfo
 }
 
-# Whether a comma separated mount option list carries the option.
-opts_ro=0
-opts_has_ro() { # options
-  opts_ro=0
+# The root of this mount namespace: the mount whose parent is not another mount
+# of this table, or whose parent is itself.
+find_root() {
+  mi_root=
+  count=${#mi_id[@]}
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    parent=${mi_parent[$i]}
+    found=0
+    j=0
+    while [ "$j" -lt "$count" ]; do
+      if [ "$j" != "$i" ] && [ "${mi_id[$j]}" = "$parent" ]; then
+        found=1
+        break
+      fi
+      j=$((j + 1))
+    done
+    if [ "$found" = 0 ]; then
+      if [ -z "$mi_root" ] || [ "${mi_mp[$i]}" = / ]; then
+        mi_root=$i
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [ -z "$mi_root" ] && [ "$count" -gt 0 ]; then
+    mi_root=0
+  fi
+}
+
+# Whether a mount point is the path itself or one of its ancestors.
+match=0
+prefix_match() { # mount point, path
+  match=0
+  case "$1" in
+    /) match=1 ;;
+    *)
+      case "$2" in
+        "$1" | "$1"/*) match=1 ;;
+      esac
+      ;;
+  esac
+}
+
+# The mount the kernel resolves for a path: the tree of mount_id and parent_id
+# links is walked from the root of the namespace, and at each step the child
+# whose mount point is the path or an ancestor of it is entered. Among siblings
+# the shortest mount point wins, because a deeper sibling can only have been
+# mounted before the shallower one and is therefore buried under it; an
+# overmount of the same mount point is a child of the mount it covers, so the
+# walk reaches it and stops on the newest one.
+#
+# Every mount whose mount point covers the path and that the walk did not
+# enter is hidden under a later mount. The longest of them is recorded: it is
+# the answer the naive longest-mount-point search would have given.
+cover_mp=
+cover_opts=
+cover_fstype=
+cover_sbopts=
+cover_chain=()
+hidden_count=0
+hidden_mp=
+cover_mount() { # path
+  target=$1
+  cover_mp=
+  cover_opts=
+  cover_fstype=
+  cover_sbopts=
+  cover_chain=()
+  hidden_count=0
+  hidden_mp=
+
+  cur=$mi_root
+  if [ -z "$cur" ]; then
+    return
+  fi
+  cover_chain+=("$cur")
+
+  steps=0
+  while [ "$steps" -lt 64 ]; do
+    steps=$((steps + 1))
+    best=
+    best_len=-1
+    i=0
+    while [ "$i" -lt "${#mi_id[@]}" ]; do
+      if [ "$i" != "$cur" ] && [ "${mi_parent[$i]}" = "${mi_id[$cur]}" ]; then
+        prefix_match "${mi_mp[$i]}" "$target"
+        if [ "$match" = 1 ]; then
+          len=${#mi_mp[$i]}
+          if [ -z "$best" ] || [ "$len" -le "$best_len" ]; then
+            best=$i
+            best_len=$len
+          fi
+        fi
+      fi
+      i=$((i + 1))
+    done
+    if [ -z "$best" ]; then
+      break
+    fi
+    cur=$best
+    cover_chain+=("$cur")
+  done
+
+  cover_mp=${mi_mp[$cur]}
+  cover_opts=${mi_opts[$cur]}
+  cover_fstype=${mi_fstype[$cur]}
+  cover_sbopts=${mi_sbopts[$cur]}
+
+  i=0
+  while [ "$i" -lt "${#mi_id[@]}" ]; do
+    prefix_match "${mi_mp[$i]}" "$target"
+    if [ "$match" = 1 ]; then
+      on_chain=0
+      if [ "${#cover_chain[@]}" -gt 0 ]; then
+        for entry in "${cover_chain[@]}"; do
+          if [ "$entry" = "$i" ]; then
+            on_chain=1
+            break
+          fi
+        done
+      fi
+      if [ "$on_chain" = 0 ]; then
+        hidden_count=$((hidden_count + 1))
+        if [ "${#mi_mp[$i]}" -gt "${#hidden_mp}" ]; then
+          hidden_mp=${mi_mp[$i]}
+        fi
+      fi
+    fi
+    i=$((i + 1))
+  done
+}
+
+# Whether a comma separated option list carries the option.
+opts_has=0
+opts_has_word() { # options, word
+  opts_has=0
   rest=$1
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -178,27 +362,39 @@ opts_has_ro() { # options
         rest=
         ;;
     esac
-    if [ "$word" = ro ]; then
-      opts_ro=1
+    if [ "$word" = "$2" ]; then
+      opts_has=1
     fi
   done
 }
 
 # stat prints the mode in octal without a fixed width, so "0" and "0000" are
 # the same mode. The leading zeros are removed to compare the value.
-mode_value=
+#
+# A mask mount point is out of reach when an ancestor of the masked path is not
+# traversable by this process: stat then fails with EACCES and there is no mode
+# to read. That is recorded, and the caller proves the mask from the mount table
+# instead of refusing on a permission this process does not hold.
+mode_value=unknown
+mode_denied=0
 mode_of() { # path
-  mode_value=$(stat -c %a "$1" 2> /dev/null)
-  if [ -z "$mode_value" ]; then
-    mode_value=unknown
+  mode_value=unknown
+  mode_denied=0
+  printed=$(stat -c %a "$1" 2> /dev/null) || printed=
+  if [ -n "$printed" ]; then
+    mode_value=$printed
+    while :; do
+      case "$mode_value" in
+        0?*) mode_value=${mode_value#0} ;;
+        *) break ;;
+      esac
+    done
     return
   fi
-  while :; do
-    case "$mode_value" in
-      0?*) mode_value=${mode_value#0} ;;
-      *) break ;;
-    esac
-  done
+  message=$(LC_ALL=C stat -c %a "$1" 2>&1) || true
+  case "$message" in
+    *'Permission denied'*) mode_denied=1 ;;
+  esac
 }
 
 stdin_pos
@@ -336,6 +532,14 @@ elif [ "$no_new_privs" != 1 ]; then
   reason='NoNewPrivs is not 1'
 fi
 
+# The mount table is read here, after the supervisor has created whatever it
+# creates while this process is alive, so a mount that propagates into this
+# namespace while the check is waiting is part of the evidence.
+read_mountinfo
+find_root
+emit mountinfo_lines "${#mi_id[@]}"
+emit mountinfo_root "${mi_root:-none}"
+
 # Every canary has to be hidden, and the mount covering it has to be an
 # inaccessible mask. A check with nothing to verify would pass on nothing, so
 # it refuses.
@@ -355,8 +559,14 @@ for canary in "${canaries[@]}"; do
     emit "canary${index}_mp" ''
     emit "canary${index}_fstype" ''
     emit "canary${index}_opts" ''
-    emit "canary${index}_mp_mode" ''
+    emit "canary${index}_sbopts" ''
     emit "canary${index}_opts_ro" ''
+    emit "canary${index}_sbopts_ro" ''
+    emit "canary${index}_mp_mode" ''
+    emit "canary${index}_mode_denied" ''
+    emit "canary${index}_mode_ok" '0'
+    emit "canary${index}_hidden" '0'
+    emit "canary${index}_hidden_mp" ''
     emit "canary${index}_mount_ok" '0'
     continue
   fi
@@ -369,26 +579,54 @@ for canary in "${canaries[@]}"; do
   emit "canary${index}_mp" "$cover_mp"
   emit "canary${index}_fstype" "$cover_fstype"
   emit "canary${index}_opts" "$cover_opts"
+  emit "canary${index}_sbopts" "$cover_sbopts"
+  opts_has_word "$cover_opts" ro
+  cover_opts_ro=$opts_has
+  emit "canary${index}_opts_ro" "$cover_opts_ro"
+  opts_has_word "$cover_sbopts" ro
+  cover_sbopts_ro=$opts_has
+  emit "canary${index}_sbopts_ro" "$cover_sbopts_ro"
   mode_of "$cover_mp"
   emit "canary${index}_mp_mode" "$mode_value"
-  opts_has_ro "$cover_opts"
-  emit "canary${index}_opts_ro" "$opts_ro"
+  emit "canary${index}_mode_denied" "$mode_denied"
+  emit "canary${index}_hidden" "$hidden_count"
+  emit "canary${index}_hidden_mp" "$hidden_mp"
+
+  # A mount is read-only when the mount options say so, or when the superblock
+  # itself is read-only.
+  cover_ro=0
+  if [ "$cover_opts_ro" = 1 ] || [ "$cover_sbopts_ro" = 1 ]; then
+    cover_ro=1
+  fi
+
+  # The mode of the mount point is the third piece of evidence and the only one
+  # that needs the path to be reachable. When stat was denied the mount table
+  # is the whole evidence, and the check refuses only on what it can see.
+  mode_ok=0
+  if [ "$mode_denied" = 1 ]; then
+    if [ "$cover_ro" = 1 ]; then
+      mode_ok=1
+    fi
+  elif [ "$mode_value" = 0 ]; then
+    mode_ok=1
+  fi
+  emit "canary${index}_mode_ok" "$mode_ok"
 
   # An inaccessible mask is a read-only tmpfs mounted over the path with mode
   # 0000 on the mount point. Anything else is not a mask: the root mount on a
   # tmpfs root, or a writable TemporaryFileSystem=, would both pass a check
   # keyed on the file system type alone.
   canary_mount_ok=1
-  if [ "$cover_mp" = / ]; then
+  if [ -z "$cover_mp" ] || [ "$cover_mp" = / ]; then
     canary_mount_ok=0
   fi
   if [ "$cover_fstype" != tmpfs ]; then
     canary_mount_ok=0
   fi
-  if [ "$opts_ro" != 1 ]; then
+  if [ "$cover_ro" != 1 ]; then
     canary_mount_ok=0
   fi
-  if [ "$mode_value" != 0 ]; then
+  if [ "$mode_ok" != 1 ]; then
     canary_mount_ok=0
   fi
   emit "canary${index}_mount_ok" "$canary_mount_ok"

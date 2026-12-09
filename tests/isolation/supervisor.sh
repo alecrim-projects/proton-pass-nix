@@ -1,11 +1,25 @@
 # Supervisor for the isolation tests.
 #
 # It builds the world one scenario needs, starts exactly one per-invocation
-# transient unit, and decides from evidence the confined renderer cannot
-# forge: the record the unit's ExecStopPost collector wrote into a root-owned
-# 0700 directory, the frame stream systemd wrote, the pass-cli record, the
-# published artefact in a directory the renderer cannot write, and the offset
-# of the token's file descriptor.
+# transient unit, and decides what happened.
+#
+# What the renderer cannot forge is the record: the unit's ExecStopPost
+# collector runs with full privileges and writes into a root-owned directory of
+# mode 0700, and it reads the result, the exit code, the exit status and the
+# restart count from the manager while the unit is still loaded. The published
+# artefact is written by this supervisor into a directory the renderer cannot
+# write either. Those two are the verdict.
+#
+# Everything else lives in the output directory, which the unit has to be able
+# to write because the pass-cli stand-in records itself there under the
+# renderer's own identity. The renderer's report, the pass-cli record, the frame
+# stream and the diagnostics are therefore cooperative self-reports: they show
+# what a well behaved run leaves behind and they catch an accident -- a token in
+# an argument vector, a record that does not match the token that was handed
+# over -- but a renderer that forges them outright is caught by the record and
+# by the artefact, not by those files. Every key copied out of the renderer's
+# report is prefixed with renderer_, so a line the renderer writes can never
+# take the place of a field this supervisor computed.
 #
 # It never reads a unit property to reach a verdict. A transient unit that
 # succeeded is collected as soon as it is inactive, so a property read after
@@ -29,6 +43,15 @@
 #     concurrent  a canary is created while the renderer is alive
 #     nested      a nested path is created while the renderer is alive
 #     recreate    a masked path is deleted and recreated while it is alive
+#     private-ancestor          a mask under an ancestor of mode 0700 that
+#                               belongs to the issuer identity
+#     private-ancestor-unmasked the same world with that one mask dropped, so
+#                               only the mount evidence can refuse
+#     submount                  a real submount appears beneath a masked
+#                               ancestor while the renderer is alive
+#     submount-nomasks          the same world with every mask dropped
+#     space                     a masked path that contains a space
+#     space-nomasks             the same world with every mask dropped
 #
 # No shebang: writeShellApplication supplies the interpreter and the PATH.
 set +e
@@ -47,25 +70,59 @@ publish_dir=/run/ppn-iso-published
 recorddir=/run/ppn-iso-record
 base=/var/lib/proton-pass-secrets
 issuer_home=/var/lib/proton-pass-issuer
-session=$issuer_home/session
+sub_src=/var/lib/proton-pass-submount
 report=/run/ppn-iso-report-$scenario
 renderer_report=$out/renderer-report
 token=$token_dir/token
 go=$out/go
 
+# The scenario that proves the entry check reads the visible mount chain and
+# not the longest mount point string: the masked ancestor is overmounted while
+# the renderer is alive, so a real mount stays buried under it.
+submount_variant=0
+private_ancestor_layout=0
+space_variant=0
+mask_issuer=1
+mask_base=1
+case "$variant" in
+  nomasks | nomount | dac) mask_issuer=0; mask_base=0 ;;
+  private-ancestor-unmasked) mask_issuer=0; private_ancestor_layout=1 ;;
+  private-ancestor) private_ancestor_layout=1 ;;
+  submount-nomasks | space-nomasks) mask_issuer=0; mask_base=0 ;;
+  submount) submount_variant=1 ;;
+  space) space_variant=1 ;;
+esac
+
+case "$variant" in
+  space | space-nomasks) base='/var/lib/proton-pass secrets' ;;
+esac
+
+session=$issuer_home/session
+sub_dst=$base/sub
+
+# The mask of the private-ancestor scenario sits below the ancestor the
+# renderer cannot traverse, so the mount point of the mask is out of reach.
+issuer_mask=$issuer_home
+if [ "$private_ancestor_layout" = 1 ]; then
+  issuer_mask=$session
+fi
+
 canary_issuer=$session/canary
 canary_base=$base/canary
 canary_late=$base/late-canary
 canary_nested=$base/sets/abc/canary
+canary_sub=$sub_dst/canary
 
 emit() {
   printf '%s=%s\n' "$1" "$2" >> "$report"
 }
 
+# The last line that carries the key wins, which is why every value read from a
+# file the renderer can write is treated as a claim and never as a verdict.
 field() { # file key
   value=
   if [ -f "$1" ]; then
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         "$2="*) value=${line#*=} ;;
       esac
@@ -74,13 +131,89 @@ field() { # file key
   printf '%s' "$value"
 }
 
+# A file that carries the same key twice is not evidence: the last line would
+# win and the first one would be invisible.
+duplicate_keys_result=0
+duplicate_keys() { # file
+  duplicate_keys_result=0
+  nl=$'\n'
+  keys=$nl
+  if [ -f "$1" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        *=*) key=${line%%=*} ;;
+        *) continue ;;
+      esac
+      case "$keys" in
+        *"$nl$key$nl"*) duplicate_keys_result=1 ;;
+        *) keys=$keys$key$nl ;;
+      esac
+    done < "$1"
+  fi
+}
+
+# Whether the token value appears anywhere in a file, whatever the file's keys
+# say and however its lines are arranged.
+has_token=0
+file_has_token() { # file
+  has_token=0
+  if [ -f "$1" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        *"$token_value"*) has_token=1 ;;
+      esac
+    done < "$1"
+  fi
+}
+
+# The whole content of a file as one line, without failing when it is absent,
+# and with the token redacted: a diagnostic may never carry it.
+slurp() { # file
+  value=
+  if [ -f "$1" ]; then
+    value=$(tr '\n' '|' < "$1" 2> /dev/null) || value=
+  fi
+  value=${value//"$token_value"/<redacted>}
+  printf '%s' "$value"
+}
+
+# The file system type of the mount that holds a path, read with statfs so that
+# no mount table parsing can be wrong about which mount is visible.
+host_fstype() { # path
+  value=$(stat -f -c %T "$1" 2> /dev/null) || value=
+  printf '%s' "${value:-none}"
+}
+
+# The hex encoded argument vector, decoded for the report only. The token is
+# redacted from it before anything is written.
+hex_to_text() { # hex
+  text=
+  rest=$1
+  while [ -n "$rest" ]; do
+    pair=${rest:0:2}
+    rest=${rest:2}
+    if [ -z "$pair" ]; then
+      break
+    fi
+    printf -v char '%b' "\\x$pair"
+    text=$text$char
+  done
+  printf '%s' "$text"
+}
+
 # ---- a clean world -----------------------------------------------------
 systemctl stop 'ppn-iso-render-*' > /dev/null 2>&1
 systemctl stop 'ppn-iso-issuer-*' > /dev/null 2>&1
 systemctl reset-failed 'ppn-iso-render-*' > /dev/null 2>&1
 systemctl reset-failed 'ppn-iso-issuer-*' > /dev/null 2>&1
 
-rm -rf "$out" "$token_dir" "$publish_dir" "$recorddir" "$base" "$issuer_home"
+# A submount left behind by an earlier scenario is detached before the
+# directory is removed: removing a mount point would delete the source.
+umount -l "$base/sub" > /dev/null 2>&1
+umount -l "$sub_dst" > /dev/null 2>&1
+umount -l "$sub_src" > /dev/null 2>&1
+
+rm -rf "$out" "$token_dir" "$publish_dir" "$recorddir" "$base" "$issuer_home" "$sub_src"
 install -d -m 1777 "$out"
 install -d -m 0700 -o root -g root "$token_dir"
 install -d -m 0755 -o root -g root "$publish_dir"
@@ -108,47 +241,6 @@ fi
 
 host_ns=$(readlink /proc/self/ns/mnt)
 emit host_ns "$host_ns"
-
-# The file system type of the most specific mount covering a path in this, the
-# supervisor's own namespace: the baseline the renderer's mount evidence has to
-# differ from, so a tmpfs root could never make that evidence vacuous.
-host_cover_fstype=
-host_cover() { # path
-  target=$1
-  host_cover_fstype=
-  best=-1
-  while IFS= read -r line; do
-    rest=$line
-    rest=${rest#* }
-    rest=${rest#* }
-    rest=${rest#* }
-    rest=${rest#* }
-    mp=${rest%% *}
-    rest=${rest#* }
-    case "$mp" in
-      /) match=1 ;;
-      *)
-        case "$target" in
-          "$mp" | "$mp"/*) match=1 ;;
-          *) match=0 ;;
-        esac
-        ;;
-    esac
-    if [ "$match" = 1 ]; then
-      len=${#mp}
-      if [ "$len" -ge "$best" ]; then
-        best=$len
-        after=${rest#* - }
-        host_cover_fstype=${after%% *}
-      fi
-    fi
-  done < /proc/self/mountinfo
-}
-
-host_cover "$session"
-emit host_session_fstype "${host_cover_fstype:-none}"
-host_cover "$base"
-emit host_base_fstype "${host_cover_fstype:-none}"
 
 probe_uid=$(id -u ppn-iso-probe)
 probe_gid=$(id -g ppn-iso-probe)
@@ -199,8 +291,16 @@ emit issuer_gid "${issuer_gid:-unknown}"
 emit issuer_name "${issuer_name:-unknown}"
 
 # ---- the paths the renderer has to see masked ---------------------------
-install -d -m "$dir_mode" -o root -g root "$issuer_home"
-install -d -m "$dir_mode" -o "$issuer_uid" -g "$issuer_gid" "$session"
+if [ "$private_ancestor_layout" = 1 ]; then
+  # The documented production layout: the issuer home belongs to the issuer
+  # identity and is mode 0700, so the renderer cannot traverse it and cannot
+  # stat the mount point of a mask below it.
+  install -d -m 0700 -o "$issuer_uid" -g "$issuer_gid" "$issuer_home"
+  install -d -m 0700 -o "$issuer_uid" -g "$issuer_gid" "$session"
+else
+  install -d -m "$dir_mode" -o root -g root "$issuer_home"
+  install -d -m "$dir_mode" -o "$issuer_uid" -g "$issuer_gid" "$session"
+fi
 if [ "$variant" != absent ]; then
   install -d -m "$dir_mode" -o root -g root "$base"
 fi
@@ -214,14 +314,34 @@ if [ "$variant" != absent ]; then
   base_canary_created=1
 fi
 
+# The source of the submount the masked ancestor buries. It is a directory of
+# the host file system, so the mount it becomes is not a tmpfs.
+sub_src_created=0
+if [ "$submount_variant" = 1 ] || [ "$variant" = submount-nomasks ]; then
+  install -d -m 0755 -o root -g root "$sub_src"
+  printf 'canary-%s-sub\n' "$scenario" > "$sub_src/canary"
+  chmod "$canary_mode" "$sub_src/canary"
+  sub_src_created=1
+fi
+
 emit base "$base"
 emit issuer_home "$issuer_home"
 emit session "$session"
+emit sub_dst "$sub_dst"
+emit sub_src_created "$sub_src_created"
 emit dir_mode "$dir_mode"
 emit canary_mode "$canary_mode"
 emit session_owner_uid_gid "$(stat -c %u:%g "$session" 2> /dev/null)"
 emit session_mode "$(stat -c %a "$session" 2> /dev/null)"
+emit issuer_home_mode "$(stat -c %a "$issuer_home" 2> /dev/null)"
+emit issuer_home_owner "$(stat -c %u:%g "$issuer_home" 2> /dev/null)"
 emit canary_file_mode "$(stat -c %a "$canary_issuer" 2> /dev/null)"
+
+# The baseline the renderer's mount evidence has to differ from, so a tmpfs
+# root could never make that evidence vacuous.
+emit host_session_fstype "$(host_fstype "$session")"
+emit host_base_fstype "$(host_fstype "$base")"
+emit host_sub_fstype "$(host_fstype "$sub_src")"
 
 # A canary is only evidence of masking when it is readable without masking, so
 # root and an ordinary unprivileged user have to read it first.
@@ -257,6 +377,11 @@ printf '%s\n' "$token_value" > "$token"
 chmod 0600 "$token"
 emit token "$token"
 
+# The digest the pass-cli stand-in has to report for the value it was handed.
+expected_digest=$(printf '%s' "$token_value" | sha256sum | cut -d ' ' -f 1)
+token_hex=$(printf '%s' "$token_value" | od -An -v -tx1 | tr -d ' \n')
+emit expected_token_digest "$expected_digest"
+
 # ---- what the renderer is asked to verify -------------------------------
 canaries=("$canary_issuer")
 if [ "$base_canary_created" = 1 ]; then
@@ -268,6 +393,9 @@ fi
 if [ "$variant" = nested ]; then
   canaries+=("$canary_nested")
 fi
+if [ "$submount_variant" = 1 ] || [ "$variant" = submount-nomasks ]; then
+  canaries+=("$canary_sub")
+fi
 
 args=(
   --report "$renderer_report"
@@ -277,7 +405,8 @@ args=(
   --pass-cli "$pass_cli"
 )
 concurrent=0
-if [ "$variant" = concurrent ] || [ "$variant" = nested ] || [ "$variant" = recreate ]; then
+if [ "$variant" = concurrent ] || [ "$variant" = nested ] || [ "$variant" = recreate ] \
+  || [ "$submount_variant" = 1 ] || [ "$variant" = submount-nomasks ]; then
   concurrent=1
   args+=(--wait-for "$go")
 fi
@@ -311,10 +440,23 @@ else
     -p "ReadWritePaths=$out"
   )
 fi
-case "$variant" in
-  nomasks | nomount | dac) : ;;
-  *) props+=(-p "InaccessiblePaths=$issuer_home" -p "InaccessiblePaths=$base") ;;
-esac
+if [ "$mask_issuer" = 1 ] || [ "$mask_base" = 1 ]; then
+  # A path list is split on whitespace, so the path with a space is quoted.
+  if [ "$mask_issuer" = 1 ]; then
+    if [ "$space_variant" = 1 ]; then
+      props+=(-p "InaccessiblePaths=\"$issuer_mask\"")
+    else
+      props+=(-p "InaccessiblePaths=$issuer_mask")
+    fi
+  fi
+  if [ "$mask_base" = 1 ]; then
+    if [ "$space_variant" = 1 ]; then
+      props+=(-p "InaccessiblePaths=\"$base\"")
+    else
+      props+=(-p "InaccessiblePaths=$base")
+    fi
+  fi
+fi
 
 # The collector runs as ExecStopPost with full privileges and in the host mount
 # namespace, and it writes the record the verdict is read from. It also runs
@@ -328,6 +470,7 @@ attempts=0
 launcher_rc=0
 ns_wait=n/a
 unit_ns_observed=
+unit_pid=
 
 wait_for_other_ns() { # unit
   i=0
@@ -337,6 +480,7 @@ wait_for_other_ns() { # unit
       observed=$(readlink "/proc/$pid/ns/mnt" 2> /dev/null)
       if [ -n "$observed" ] && [ "$observed" != "$host_ns" ]; then
         unit_ns_observed=$observed
+        unit_pid=$pid
         return 0
       fi
     fi
@@ -359,14 +503,17 @@ wait_for_unit_end() { # unit
   return 1
 }
 
+submount_created=0
+submount_in_unit=0
+
 if [ "$variant" = setpriv ]; then
   # The same identity the unit would give: an unprivileged uid from the range
   # systemd draws dynamic users from, no supplementary groups, every capability
   # set empty and no new privileges, but in the host mount namespace. setpriv
   # copies the effective id to the saved one, so every uid and every gid is the
-  # same value here too.
+  # same value here too. Neither the uid nor the gid may be the issuer's.
   unit_uid=61184
-  if [ "${issuer_uid:-}" = "$unit_uid" ]; then
+  if [ "${issuer_uid:-}" = "$unit_uid" ] || [ "${issuer_gid:-}" = "$unit_uid" ]; then
     unit_uid=61185
   fi
   emit unit_uid "$unit_uid"
@@ -406,6 +553,22 @@ else
         printf 'canary-%s-recreated\n' "$scenario" > "$canary_issuer"
         chmod "$canary_mode" "$canary_issuer"
         ;;
+      submount | submount-nomasks)
+        # A real mount appears beneath the masked ancestor while the renderer
+        # is alive. It propagates into the namespace of the unit, where the
+        # mask hides it, so the mount table keeps a line for a mount the kernel
+        # never resolves for the canary.
+        install -d -m 0755 -o root -g root "$sub_dst"
+        mount --bind "$sub_src" "$sub_dst" > /dev/null 2>&1
+        submount_created=1
+        if [ -n "$unit_pid" ] && [ -r "/proc/$unit_pid/mountinfo" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+              *" $sub_dst "*) submount_in_unit=1 ;;
+            esac
+          done < "/proc/$unit_pid/mountinfo"
+        fi
+        ;;
     esac
     : > "$go"
   fi
@@ -418,6 +581,8 @@ emit unit "${unit:-none}"
 emit launcher_rc "$launcher_rc"
 emit ns_wait "$ns_wait"
 emit unit_ns_observed "${unit_ns_observed:-none}"
+emit submount_created "$submount_created"
+emit submount_in_unit "$submount_in_unit"
 
 # ---- what the collector recorded inside the unit ------------------------
 # The only source of the result, the exit code, the exit status and the
@@ -426,6 +591,11 @@ emit unit_ns_observed "${unit_ns_observed:-none}"
 record_present=0
 if [ -f "$record" ]; then
   record_present=1
+fi
+record_duplicate_keys=0
+if [ "$record_present" = 1 ]; then
+  duplicate_keys "$record"
+  record_duplicate_keys=$duplicate_keys_result
 fi
 collector_uid=n/a
 record_unit=n/a
@@ -444,6 +614,7 @@ if [ "$record_present" = 1 ]; then
   nrestarts=$(field "$record" NRESTARTS)
 fi
 emit record_present "$record_present"
+emit record_duplicate_keys "$record_duplicate_keys"
 emit collector_uid "${collector_uid:-unknown}"
 emit record_unit "${record_unit:-unknown}"
 emit record_job "${record_job:-none}"
@@ -498,11 +669,11 @@ emit units_started "$units_started"
 emit units_listed "$units_listed"
 
 # ---- what the renderer left behind --------------------------------------
-renderer_report_present=0
+report_file_present=0
 if [ -f "$renderer_report" ]; then
-  renderer_report_present=1
+  report_file_present=1
 fi
-emit renderer_report_present "$renderer_report_present"
+emit report_file_present "$report_file_present"
 
 frames_lines=0
 frames_marker=0
@@ -521,27 +692,59 @@ passcli_marker=0
 passcli_uid=none
 passcli_gid=none
 passcli_token=none
+passcli_token_digest=none
+passcli_argv_hex=none
 passcli_argv=none
 passcli_argv_has_token=0
+passcli_record_has_token=0
+passcli_duplicate_keys=0
 if [ -f "$out/pass-cli-started" ]; then
   passcli_marker=1
+  # The whole record is scanned for the token before any single line of it is
+  # trusted: a record that carries the token anywhere is not evidence of a
+  # clean hand-over, whatever its keys say.
+  file_has_token "$out/pass-cli-started"
+  passcli_record_has_token=$has_token
+  duplicate_keys "$out/pass-cli-started"
+  passcli_duplicate_keys=$duplicate_keys_result
   passcli_uid=$(field "$out/pass-cli-started" uid)
   passcli_gid=$(field "$out/pass-cli-started" gid)
   passcli_token=$(field "$out/pass-cli-started" token)
-  passcli_argv=$(field "$out/pass-cli-started" argv)
-  case "$passcli_argv" in
-    *"$token_value"*) passcli_argv_has_token=1 ;;
+  passcli_token_digest=$(field "$out/pass-cli-started" token_sha256)
+  passcli_argv_hex=$(field "$out/pass-cli-started" argv_hex)
+  case "$passcli_argv_hex" in
+    *"$token_hex"*) passcli_argv_has_token=1 ;;
   esac
-  # The token must never reach a diagnostic, so it is redacted from the
-  # recorded argument vector before the report is written.
+  # The token must never reach a diagnostic, so it is redacted from the decoded
+  # argument vector before the report is written.
+  passcli_argv=$(hex_to_text "$passcli_argv_hex")
   passcli_argv=${passcli_argv//"$token_value"/<redacted>}
 fi
 emit passcli_marker "$passcli_marker"
 emit passcli_uid "${passcli_uid:-none}"
 emit passcli_gid "${passcli_gid:-none}"
 emit passcli_token "${passcli_token:-none}"
+emit passcli_token_digest "${passcli_token_digest:-none}"
+emit passcli_argv_hex "${passcli_argv_hex:-none}"
 emit passcli_argv "${passcli_argv:-none}"
 emit passcli_argv_has_token "$passcli_argv_has_token"
+emit passcli_record_has_token "$passcli_record_has_token"
+emit passcli_duplicate_keys "$passcli_duplicate_keys"
+
+# Nothing the renderer can leave behind may hold the token value.
+out_token_leak=0
+out_token_file=none
+for candidate in "$out"/*; do
+  if [ -f "$candidate" ]; then
+    file_has_token "$candidate"
+    if [ "$has_token" = 1 ]; then
+      out_token_leak=1
+      out_token_file=${candidate##*/}
+    fi
+  fi
+done
+emit out_token_leak "$out_token_leak"
+emit out_token_file "$out_token_file"
 
 renderer_ns=$(field "$renderer_report" ns_mnt)
 ns_is_host=unknown
@@ -552,7 +755,7 @@ if [ -n "$renderer_ns" ]; then
     ns_is_host=0
   fi
 fi
-emit renderer_ns "${renderer_ns:-none}"
+emit observed_ns "${renderer_ns:-none}"
 emit ns_is_host "$ns_is_host"
 
 allowed=$(field "$renderer_report" allowed)
@@ -584,16 +787,27 @@ if [ "$variant" = recreate ]; then
   emit recreated_canary_root "$canary_root_reads"
   emit recreated_canary_probe "$canary_probe_reads"
 fi
+if [ "$submount_variant" = 1 ] || [ "$variant" = submount-nomasks ]; then
+  proof "$canary_sub"
+  emit sub_canary_present "$(if [ -e "$canary_sub" ]; then printf 1; else printf 0; fi)"
+  emit sub_canary_root "$canary_root_reads"
+  emit sub_canary_probe "$canary_probe_reads"
+fi
 
-# The pass-cli stand-in records who started it, whether it was handed a token
-# and what its argument vector was. A renderer that never handed the token to
-# the child, or that put the token in the child's argument vector, is caught
-# here and not by the existence of the file alone.
+# The pass-cli stand-in records who started it, a digest of the token it was
+# handed and its argument vector. A renderer that never handed the token to
+# the child, that handed over another value, or that put the token in the
+# child's argument vector, is caught here and not by the existence of the file
+# alone.
 render_uid=$(field "$renderer_report" uid_eff)
 render_gid=$(field "$renderer_report" gid_eff)
 passcli_evidence_ok=0
 if [ "$passcli_marker" = 1 ] && [ "$passcli_token" = set ] \
+  && [ "$passcli_token_digest" = "$expected_digest" ] \
   && [ "$passcli_argv_has_token" = 0 ] \
+  && [ "$passcli_record_has_token" = 0 ] \
+  && [ "$passcli_duplicate_keys" = 0 ] \
+  && [ "$out_token_leak" = 0 ] \
   && [ -n "$render_uid" ] && [ "$passcli_uid" = "$render_uid" ] \
   && [ -n "$render_gid" ] && [ "$passcli_gid" = "$render_gid" ]; then
   passcli_evidence_ok=1
@@ -602,10 +816,11 @@ emit passcli_evidence_ok "$passcli_evidence_ok"
 
 # ---- the verdict --------------------------------------------------------
 published=NO
-if [ "$renderer_report_present" = 1 ] && [ "${allowed:-}" = 1 ] \
+if [ "$report_file_present" = 1 ] && [ "${allowed:-}" = 1 ] \
   && [ "$frames_lines" = 1 ] && [ "$frames_marker" = 1 ] \
   && [ "$passcli_marker" = 1 ] && [ "$passcli_evidence_ok" = 1 ] \
-  && [ "$record_present" = 1 ] && [ "${collector_uid:-}" = 0 ] \
+  && [ "$record_present" = 1 ] && [ "$record_duplicate_keys" = 0 ] \
+  && [ "${collector_uid:-}" = 0 ] \
   && [ "$record_unit" = "$unit" ] && [ -z "$record_job" ] \
   && [ "$unit_result" = success ] && [ "$exec_main_code" = exited ] \
   && [ "$exec_main_status" = 0 ] && [ "$nrestarts" = 0 ]; then
@@ -619,17 +834,21 @@ fi
 emit published "$published"
 emit artifact "$artifact"
 
-emit stderr "$(tr '\n' '|' < "$out/stderr" 2> /dev/null)"
-emit launcher "$(tr '\n' '|' < "$out/launcher" 2> /dev/null)"
+emit stderr "$(slurp "$out/stderr")"
+emit launcher "$(slurp "$out/launcher")"
 
-# The renderer's own record, appended verbatim: the check's evidence.
-if [ "$renderer_report_present" = 1 ]; then
-  while IFS= read -r line; do
-    printf '%s\n' "$line" >> "$report"
+# The renderer's own record, with every key prefixed: the check's evidence, and
+# never a field this supervisor computed.
+if [ "$report_file_present" = 1 ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf 'renderer_%s\n' "$line" >> "$report"
   done < "$renderer_report"
 fi
 
 # ---- clean up -----------------------------------------------------------
+if [ "$submount_created" = 1 ]; then
+  umount "$sub_dst" > /dev/null 2>&1
+fi
 if [ -n "$unit" ]; then
   systemctl stop "$unit" > /dev/null 2>&1
   systemctl reset-failed "$unit" > /dev/null 2>&1
