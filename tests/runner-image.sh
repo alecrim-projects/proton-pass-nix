@@ -12,7 +12,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
-image="proton-pass-nix-runner-test"
+image="proton-pass-nix-runner-test-$$"
 token="AAAA-registration-token-$$"
 records=/tmp/records
 newline=$'\n'
@@ -55,7 +55,14 @@ id -u > "$out/$name.uid"
 hostname > "$out/$name.hostname"
 cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' > "$out/$name.cmdlines" || true
 if [ "${STUB_SMOKE:-0}" = 1 ]; then
-  ./bin/Runner.Listener --version > "$out/$name.listener" 2>&1 || true
+  # The exit status is recorded, and standard output is kept apart from
+  # standard error: a missing listener or a shared-library failure must not
+  # pass for a version line.
+  if ./bin/Runner.Listener --version > "$out/$name.listener" 2> "$out/$name.listener.err"; then
+    printf 'ok' > "$out/$name.listener-status"
+  else
+    printf 'failed' > "$out/$name.listener-status"
+  fi
   nix --version > "$out/$name.nix" 2>&1 || true
   if nix build --impure --no-link --expr 'derivation {
     name = "runner-smoke";
@@ -218,6 +225,17 @@ expect_status repo-more-input 0
 expect_token_handling repo-more-input
 expect_children repo-more-input
 
+# A token variable the container already carried is replaced for the
+# configuration step and removed from the run step altogether.
+run_case stale-token "$token$newline" -e RUNNER_URL=https://github.com/owner/repo \
+  -e ACTIONS_RUNNER_INPUT_TOKEN=stale
+expect_status stale-token 0
+expect_token_handling stale-token
+expect_children stale-token
+if grep -Fq -- "ACTIONS_RUNNER_INPUT_TOKEN=" "$work/stale-token/run.sh.env"; then
+  fail "stale-token: the token variable reached the environment of the run step"
+fi
+
 # The newline ends the token: the entrypoint must not wait for the end of the
 # stream, so the container has to finish while standard input stays open.
 mkdir -p "$work/open-stdin"
@@ -226,7 +244,9 @@ mkfifo "$work/open-stdin.fifo"
 (
   exec 3> "$work/open-stdin.fifo"
   printf '%s\n' "$token" >&3
-  sleep 45
+  # The subshell becomes the sleep itself, so killing the holder cannot leave
+  # the sleep behind holding the pipe open.
+  exec sleep 45
 ) &
 holder=$!
 start=$SECONDS
@@ -314,7 +334,10 @@ expect_children run-status
 run_case smoke "$token$newline" -e RUNNER_URL=https://github.com/owner/repo -e STUB_SMOKE=1
 expect_status smoke 0
 expect_children smoke
-[ -s "$work/smoke/config.sh.listener" ] || fail "smoke: the runner listener is missing"
+[ "$(cat "$work/smoke/config.sh.listener-status")" = ok ] \
+  || fail "smoke: the runner listener did not report its version: $(cat "$work/smoke/config.sh.listener.err")"
+[ -s "$work/smoke/config.sh.listener" ] \
+  || fail "smoke: the runner listener printed nothing on standard output"
 grep -Fq -- "nix (Nix)" "$work/smoke/config.sh.nix" || fail "smoke: nix is missing"
 [ "$(cat "$work/smoke/config.sh.nix-build-status")" = ok ] \
   || fail "smoke: a nix build failed: $(cat "$work/smoke/config.sh.nix-build")"

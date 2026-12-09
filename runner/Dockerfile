@@ -10,18 +10,22 @@
 FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS nix
 
 # The entrypoint binary is built inside the image, against the nixpkgs revision
-# the tests already pin, so no binary is ever copied from a host. The build is
-# static: the Ubuntu stage below runs it without carrying a toolchain or a
-# libc of its own along.
+# the tests already pin, so no binary is ever copied from a host. The build goes
+# through the repository's package.nix, so the image and the flake cannot drift
+# when the package's version or build flags change. The build is static: the
+# Ubuntu stage below runs it without carrying a toolchain or a libc of its own
+# along.
 FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS build
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock package.nix ./
 COPY tests/nixpkgs.nix ./tests/nixpkgs.nix
 COPY src ./src
 
+# The Nix build runs without its sandbox and without build users: it already
+# runs inside a container, where the sandbox has no privileges to set up.
 RUN set -eu; \
-    build='let pkgs = import ./tests/nixpkgs.nix { }; src = ./.; in pkgs.pkgsStatic.rustPlatform.buildRustPackage { pname = "proton-pass-nix"; version = "0.1.0"; inherit src; cargoLock.lockFile = src + "/Cargo.lock"; }'; \
+    build='let pkgs = import ./tests/nixpkgs.nix { }; in pkgs.pkgsStatic.callPackage ./package.nix { src = ./.; }'; \
     nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
         --option build-users-group '' \
         build --impure --no-link --print-out-paths --expr "$build" > /entrypoint-path; \

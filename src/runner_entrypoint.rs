@@ -9,6 +9,10 @@
 //! The token never reaches an argument vector, a diagnostic or the environment
 //! of the run step: it is held in a type without a `Debug` implementation, and
 //! every diagnostic is a fixed string.
+//!
+//! An environment value that is not valid UTF-8 is refused with a fixed
+//! diagnostic: `RUNNER_URL`, `RUNNER_GROUP` and `NIX_CONFIG` are never read as
+//! if they were not set.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -100,6 +104,50 @@ impl ScopeError {
     }
 }
 
+/// What an environment variable holds.
+#[derive(Debug, PartialEq, Eq)]
+enum Variable {
+    /// The variable is not set at all.
+    Unset,
+    /// The variable holds text.
+    Text(String),
+    /// The variable holds bytes that are not valid UTF-8.
+    NotUnicode,
+}
+
+impl Variable {
+    /// Read `name` from the environment, telling an absent variable apart from
+    /// one whose value is not valid UTF-8. A value that cannot be read as text
+    /// is never treated as if it were not set.
+    fn read(name: &str) -> Self {
+        match env::var(name) {
+            Ok(value) => Variable::Text(value),
+            Err(env::VarError::NotPresent) => Variable::Unset,
+            Err(env::VarError::NotUnicode(_)) => Variable::NotUnicode,
+        }
+    }
+}
+
+/// Why the environment was refused. No variant carries input.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The registration scope is not acceptable.
+    Scope(ScopeError),
+    /// `NIX_CONFIG` is set to bytes that are not valid UTF-8.
+    NixConfig,
+}
+
+impl Refusal {
+    /// The diagnostic for this refusal. It is a fixed string: nothing from the
+    /// environment reaches a log line.
+    fn message(&self) -> &'static str {
+        match self {
+            Refusal::Scope(error) => error.message(),
+            Refusal::NixConfig => "Set NIX_CONFIG to UTF-8 text, or leave it unset",
+        }
+    }
+}
+
 /// A registration token. There is deliberately no `Debug` implementation, so
 /// the value cannot be printed by accident.
 struct RegistrationToken {
@@ -120,7 +168,7 @@ enum TokenError {
     Empty,
     /// The line is longer than any registration token.
     TooLong,
-    /// The line is not valid UTF-8.
+    /// The line is not valid UTF-8, or it carries a NUL byte.
     Invalid,
     /// Standard input could not be read.
     Unreadable,
@@ -235,6 +283,56 @@ pub fn nix_config(current: Option<&str>, kvm_usable: bool) -> Option<String> {
     }
 }
 
+/// What the environment selects for this registration.
+struct Settings {
+    /// The accepted registration scope.
+    scope: Scope,
+    /// The URL the configuration step registers with.
+    url: String,
+    /// The `NIX_CONFIG` the children see, or `None` when it stays as it is.
+    nix_config: Option<String>,
+}
+
+/// Decide the registration scope and the Nix configuration from what the
+/// environment holds.
+///
+/// A variable that is set to bytes which are not valid UTF-8 is refused instead
+/// of being read as absent: a URL that cannot be read is not a URL this runner
+/// may register with, a group that cannot be read is still a group that is set,
+/// and a `NIX_CONFIG` that cannot be read must never be replaced by the KVM
+/// feature. Every refusal keeps the fixed diagnostic and the exit status of the
+/// refusal it stands in for.
+fn settings(
+    url: &Variable,
+    group: &Variable,
+    nix: &Variable,
+    kvm_usable: bool,
+) -> Result<Settings, Refusal> {
+    let url = match url {
+        Variable::Text(value) => value.as_str(),
+        Variable::Unset => "",
+        Variable::NotUnicode => return Err(Refusal::Scope(ScopeError::InvalidUrl)),
+    };
+    let scope = match group {
+        Variable::Text(value) => resolve_scope(url, value),
+        Variable::Unset => resolve_scope(url, ""),
+        // The group is set, so it is refused the way a set group is refused:
+        // a repository URL takes none, and an organisation URL needs a name.
+        Variable::NotUnicode => match resolve_scope(url, "") {
+            Ok(Scope::Repository) => Err(ScopeError::GroupWithRepository),
+            Err(ScopeError::InvalidUrl) => Err(ScopeError::InvalidUrl),
+            _ => Err(ScopeError::GroupInvalid),
+        },
+    }
+    .map_err(Refusal::Scope)?;
+    let current = match nix {
+        Variable::Text(value) => Some(value.as_str()),
+        Variable::Unset => None,
+        Variable::NotUnicode => return Err(Refusal::NixConfig),
+    };
+    Ok(Settings { scope, url: url.to_string(), nix_config: nix_config(current, kvm_usable) })
+}
+
 /// Read one line of standard input as a registration token.
 ///
 /// The line ends at the first newline or at end of file, whichever comes
@@ -266,6 +364,12 @@ fn read_token_line<R: BufRead>(reader: &mut R) -> Result<RegistrationToken, Toke
     }
     if raw.is_empty() {
         return Err(TokenError::Empty);
+    }
+    // A NUL byte is valid UTF-8, but no child can be handed an environment
+    // value that contains one: refusing the line here keeps the refusal a fixed
+    // diagnostic instead of a failure to start the configuration step.
+    if raw.contains(&0) {
+        return Err(TokenError::Invalid);
     }
     match String::from_utf8(raw) {
         Ok(value) => Ok(RegistrationToken { value }),
@@ -312,12 +416,13 @@ fn exit_status_of(status: ExitStatus) -> u8 {
 ///
 /// A failed configuration must not start the runner.
 pub fn run() -> ExitCode {
-    let url = env::var("RUNNER_URL").unwrap_or_default();
-    let group = env::var("RUNNER_GROUP").unwrap_or_default();
-    let scope = match resolve_scope(&url, &group) {
-        Ok(scope) => scope,
-        Err(error) => {
-            eprintln!("{}", error.message());
+    let url = Variable::read("RUNNER_URL");
+    let group = Variable::read("RUNNER_GROUP");
+    let nix = Variable::read("NIX_CONFIG");
+    let settings = match settings(&url, &group, &nix, kvm_is_usable()) {
+        Ok(settings) => settings,
+        Err(refusal) => {
+            eprintln!("{}", refusal.message());
             return ExitCode::from(REFUSED);
         }
     };
@@ -330,18 +435,19 @@ pub fn run() -> ExitCode {
         }
     };
 
+    // A name or a label that is unset, empty or not text falls back to the
+    // default: neither selects a registration scope, so neither is refused.
     let name = runner_name(env::var("RUNNER_NAME").ok().as_deref(), &hostname());
     let labels = runner_labels(env::var("RUNNER_LABELS").ok().as_deref());
-    let nix_config = nix_config(env::var("NIX_CONFIG").ok().as_deref(), kvm_is_usable());
 
     // The runner reads and clears ACTIONS_RUNNER_INPUT_TOKEN, which keeps the
     // token out of process arguments. It is set on this child only.
     let mut configure = Command::new(CONFIG_SCRIPT);
     configure
-        .args(config_arguments(&scope, &url, &name, &labels))
+        .args(config_arguments(&settings.scope, &settings.url, &name, &labels))
         .env(TOKEN_VARIABLE, token.expose())
         .stdin(Stdio::null());
-    if let Some(value) = &nix_config {
+    if let Some(value) = &settings.nix_config {
         configure.env("NIX_CONFIG", value);
     }
 
@@ -362,7 +468,7 @@ pub fn run() -> ExitCode {
     // step even when the image already carried the variable.
     let mut runner = Command::new(RUN_SCRIPT);
     runner.env_remove(TOKEN_VARIABLE).stdin(Stdio::null());
-    if let Some(value) = &nix_config {
+    if let Some(value) = &settings.nix_config {
         runner.env("NIX_CONFIG", value);
     }
     let error = runner.exec();
@@ -604,8 +710,102 @@ mod tests {
     }
 
     #[test]
+    fn a_token_with_a_nul_byte_is_refused() {
+        // A NUL byte is valid UTF-8, but no child can be given an environment
+        // value that carries one: the line is an invalid token, not a token
+        // that makes the configuration step fail to start.
+        assert_eq!(read_token_line(&mut &b"AAAA\0token"[..]).err(), Some(TokenError::Invalid));
+        assert_eq!(read_token_line(&mut &b"\0"[..]).err(), Some(TokenError::Invalid));
+        assert_eq!(read_token_line(&mut &b"AAAA-token\0\n"[..]).err(), Some(TokenError::Invalid));
+    }
+
+    #[test]
     fn a_carriage_return_stays_part_of_the_line() {
         let token = read_token_line(&mut &b"AAAA-token\r\n"[..]).expect("token");
         assert_eq!(token.expose(), "AAAA-token\r");
+    }
+
+    #[test]
+    fn a_variable_that_is_not_utf8_is_refused_instead_of_counting_as_unset() {
+        let repository = || Variable::Text("https://github.com/owner/repo".to_string());
+        let organization = || Variable::Text("https://github.com/org".to_string());
+        let elsewhere = || Variable::Text("https://example.com/owner/repo".to_string());
+
+        // A URL that cannot be read is not a URL this runner may register with.
+        assert_eq!(
+            settings(&Variable::NotUnicode, &Variable::Unset, &Variable::Unset, false).err(),
+            Some(Refusal::Scope(ScopeError::InvalidUrl))
+        );
+
+        // A group that cannot be read is still a group that is set: a repository
+        // URL takes none, and an organisation URL needs a readable name.
+        assert_eq!(
+            settings(&repository(), &Variable::NotUnicode, &Variable::Unset, false).err(),
+            Some(Refusal::Scope(ScopeError::GroupWithRepository))
+        );
+        assert_eq!(
+            settings(&organization(), &Variable::NotUnicode, &Variable::Unset, false).err(),
+            Some(Refusal::Scope(ScopeError::GroupInvalid))
+        );
+        // An unusable URL is still refused as an unusable URL.
+        assert_eq!(
+            settings(&elsewhere(), &Variable::NotUnicode, &Variable::Unset, false).err(),
+            Some(Refusal::Scope(ScopeError::InvalidUrl))
+        );
+
+        // A NIX_CONFIG that cannot be read is refused whether or not KVM is
+        // usable: it must never be silently replaced by the KVM feature.
+        for kvm_usable in [false, true] {
+            assert_eq!(
+                settings(&repository(), &Variable::Unset, &Variable::NotUnicode, kvm_usable).err(),
+                Some(Refusal::NixConfig)
+            );
+        }
+    }
+
+    #[test]
+    fn settings_read_the_environment_when_it_holds_text() {
+        let organization = settings(
+            &Variable::Text("https://github.com/org".to_string()),
+            &Variable::Text("ci".to_string()),
+            &Variable::Text("sandbox = false".to_string()),
+            true,
+        )
+        .expect("settings");
+        assert_eq!(organization.scope, Scope::Organization { group: "ci".to_string() });
+        assert_eq!(organization.url, "https://github.com/org");
+        assert_eq!(
+            organization.nix_config,
+            Some("sandbox = false\nextra-system-features = kvm".to_string())
+        );
+
+        // An unset variable counts as unset.
+        let repository = settings(
+            &Variable::Text("https://github.com/owner/repo".to_string()),
+            &Variable::Unset,
+            &Variable::Unset,
+            false,
+        )
+        .expect("settings");
+        assert_eq!(repository.scope, Scope::Repository);
+        assert_eq!(repository.url, "https://github.com/owner/repo");
+        assert_eq!(repository.nix_config, None);
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_diagnostic_of_the_refusal_it_stands_in_for() {
+        assert_eq!(
+            Refusal::Scope(ScopeError::InvalidUrl).message(),
+            ScopeError::InvalidUrl.message()
+        );
+        assert_eq!(
+            Refusal::Scope(ScopeError::GroupWithRepository).message(),
+            "RUNNER_GROUP requires an organization URL"
+        );
+        assert_eq!(
+            Refusal::Scope(ScopeError::GroupInvalid).message(),
+            "Set RUNNER_GROUP to the name of a dedicated organization runner group"
+        );
+        assert_eq!(Refusal::NixConfig.message(), "Set NIX_CONFIG to UTF-8 text, or leave it unset");
     }
 }

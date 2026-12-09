@@ -1,6 +1,13 @@
 # The runner image build context is the repository root.
-.git
-.codegraph
-target
-result
-result-*
+#
+# It is an allowlist: everything is denied, and only the paths the entrypoint
+# build reads are let back in. A denylist would upload the whole checkout,
+# untracked files included, into the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!package.nix
+!src
+!src/**
+!tests
+!tests/nixpkgs.nix
