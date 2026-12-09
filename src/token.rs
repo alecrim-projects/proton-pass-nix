@@ -168,9 +168,13 @@ pub fn is_safe_pat_id(id: &str) -> bool {
 ///    to U+200F, the bidirectional embeddings and overrides U+202A to U+202E,
 ///    the isolates U+2066 to U+2069, the soft hyphen U+00AD and the byte-order
 ///    mark U+FEFF among them;
-/// 2. the Default_Ignorable_Code_Point characters that are *not* Cf: U+034F
-///    COMBINING GRAPHEME JOINER, the Khmer vowel inherents U+17B4 and U+17B5,
-///    and the variation selectors U+FE00 to U+FE0F and U+E0100 to U+E01EF;
+/// 2. some of the Default_Ignorable_Code_Point characters that are *not* Cf:
+///    U+034F COMBINING GRAPHEME JOINER, the Khmer vowel inherents U+17B4 and
+///    U+17B5, and the variation selectors U+FE00 to U+FE0F and U+E0100 to
+///    U+E01EF. The unassigned reserved ranges and the Mongolian free variation
+///    selectors are left out: they are not produced by a Proton Pass item name
+///    or id, and an unassigned code point renders as a replacement glyph rather
+///    than as invisible text, so it cannot make one value look like another;
 /// 3. the blank fillers that render as nothing: U+2800 BRAILLE PATTERN BLANK
 ///    and the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0.
 ///
