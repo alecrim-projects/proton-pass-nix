@@ -35,6 +35,11 @@ strMatching
 lib.match"
 
 shell_banned="=~
+egrep
+rgrep
+zgrep
+bzgrep
+xzgrep
 grep -E
 grep -o
 grep -P
@@ -102,7 +107,10 @@ $2
 EOF
 }
 
-# Every grep invocation has to be a fixed-string search.
+# Every grep invocation has to be a fixed-string search. Every occurrence of
+# "grep " on a line is checked, not only the first one: a reference such as
+# pkgs.gnugrep must neither hide a real invocation later on the same line nor
+# make the line itself an invocation.
 scan_grep() { # path
   file=$1
   while IFS= read -r hit; do
@@ -114,18 +122,28 @@ scan_grep() { # path
     case "$text" in
       *no-regex-ok*) markers=$((markers + 1)); continue ;;
     esac
-    # A reference such as pkgs.gnugrep is not an invocation: skip a match whose
-    # preceding character is part of a word.
-    before=${text%%"grep "*}
-    if [ -n "$before" ]; then
-      case "${before: -1}" in
-        [A-Za-z0-9_.-]) continue ;;
+    rest=$text
+    while :; do
+      case "$rest" in
+        *"grep "*) : ;;
+        *) break ;;
       esac
-    fi
-    case "$text" in
-      *-F*) : ;;
-      *) record "$file" "$line" "grep without -F" ;;
-    esac
+      before=${rest%%"grep "*}
+      after=${rest#*"grep "}
+      rest=$after
+      # A reference such as pkgs.gnugrep is not an invocation: skip this
+      # occurrence when the character before it is part of a word, and carry
+      # on with the next one.
+      if [ -n "$before" ]; then
+        case "${before: -1}" in
+          [A-Za-z0-9_.-]) continue ;;
+        esac
+      fi
+      case "$after" in
+        *-F*) : ;;
+        *) record "$file" "$line" "grep without -F"; break ;;
+      esac
+    done
   done < <(grep -Fn -- "grep " "$root/$file" 2>/dev/null)
 }
 
@@ -150,7 +168,7 @@ kind_of() {
     *.rs) printf 'rust' ;;
     *.toml|*.lock) printf 'manifest' ;;
     *.yml|*.yaml) printf 'shell' ;;
-    Dockerfile*) printf 'shell' ;;
+    Dockerfile*|*/Dockerfile*) printf 'shell' ;;
     *.md) printf 'shell' ;;
     *)
       if head -c 64 "$root/$1" 2>/dev/null | grep -Fq -- "bash" ||

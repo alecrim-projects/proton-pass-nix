@@ -16,6 +16,8 @@ let
       [
         "AGENTS.md"
         "README.md"
+        "Cargo.toml"
+        "Cargo.lock"
         "flake.nix"
         "module.nix"
         "package.nix"
