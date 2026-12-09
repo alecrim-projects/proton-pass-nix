@@ -3,12 +3,13 @@
 # It builds the world one scenario needs, starts exactly one per-invocation
 # transient unit, and decides what happened.
 #
-# What the renderer cannot forge is the record: the unit's ExecStopPost
-# collector runs with full privileges and writes into a root-owned directory of
-# mode 0700, and it reads the result, the exit code, the exit status and the
-# restart count from the manager while the unit is still loaded. The published
-# artefact is written by this supervisor into a directory the renderer cannot
-# write either. Those two are the verdict.
+# What the record proves is abnormal termination: a signal, a non-zero exit, a
+# timeout, an external stop or a restart cannot be forged, because the
+# collector reads the result, the exit code, the exit status and the restart
+# count from the manager while the unit is still loaded and writes them into a
+# root-owned directory of mode 0700. The published artefact is written by this
+# supervisor into a directory the renderer cannot write either. Those two are
+# the verdict.
 #
 # Everything else lives in the output directory, which the unit has to be able
 # to write because the pass-cli stand-in records itself there under the
@@ -16,8 +17,12 @@
 # stream and the diagnostics are therefore cooperative self-reports: they show
 # what a well behaved run leaves behind and they catch an accident -- a token in
 # an argument vector, a record that does not match the token that was handed
-# over -- but a renderer that forges them outright is caught by the record and
-# by the artefact, not by those files. Every key copied out of the renderer's
+# over. A renderer that simply exits zero produces a genuinely clean record, and
+# it holds the real token on standard input, so it can compute the digest the
+# supervisor compares and write every one of those files itself. The entry check
+# is therefore a guard for a trusted renderer running in a misconfigured unit,
+# not a guard against a hostile renderer; the real defence is that the renderer
+# binary is trusted code from the flake. Every key copied out of the renderer's
 # report is prefixed with renderer_, so a line the renderer writes can never
 # take the place of a field this supervisor computed.
 #
@@ -195,6 +200,10 @@ hex_to_text() { # hex
     if [ -z "$pair" ]; then
       break
     fi
+    if [ "$pair" = "00" ]; then
+      text=$text' | '
+      continue
+    fi
     printf -v char '%b' "\\x$pair"
     text=$text$char
   done
@@ -213,7 +222,8 @@ umount -l "$base/sub" > /dev/null 2>&1
 umount -l "$sub_dst" > /dev/null 2>&1
 umount -l "$sub_src" > /dev/null 2>&1
 
-rm -rf "$out" "$token_dir" "$publish_dir" "$recorddir" "$base" "$issuer_home" "$sub_src"
+rm -rf "$out" "$token_dir" "$publish_dir" "$recorddir" "$base" "$issuer_home" "$sub_src" \
+  '/var/lib/proton-pass secrets'
 install -d -m 1777 "$out"
 install -d -m 0700 -o root -g root "$token_dir"
 install -d -m 0755 -o root -g root "$publish_dir"
@@ -573,7 +583,13 @@ else
     : > "$go"
   fi
 
-  wait_for_unit_end "$unit"
+  if ! wait_for_unit_end "$unit"; then
+    emit unit_wait_timeout 1
+    # A unit that never ends is not a clean run.
+    if [ -z "${unit_result:-}" ]; then unit_result=timeout; fi
+  else
+    emit unit_wait_timeout 0
+  fi
 fi
 
 emit attempts "$attempts"
@@ -670,10 +686,14 @@ emit units_listed "$units_listed"
 
 # ---- what the renderer left behind --------------------------------------
 report_file_present=0
+renderer_report_duplicate_keys=0
 if [ -f "$renderer_report" ]; then
   report_file_present=1
+  duplicate_keys "$renderer_report"
+  renderer_report_duplicate_keys=$duplicate_keys_result
 fi
 emit report_file_present "$report_file_present"
+emit renderer_report_duplicate_keys "$renderer_report_duplicate_keys"
 
 frames_lines=0
 frames_marker=0
@@ -718,6 +738,9 @@ if [ -f "$out/pass-cli-started" ]; then
   # The token must never reach a diagnostic, so it is redacted from the decoded
   # argument vector before the report is written.
   passcli_argv=$(hex_to_text "$passcli_argv_hex")
+  # A newline in an argument must not become a key=value line in this report.
+  passcli_argv=${passcli_argv//$'\n'/|}
+  passcli_argv=${passcli_argv//$'\r'/|}
   passcli_argv=${passcli_argv//"$token_value"/<redacted>}
 fi
 emit passcli_marker "$passcli_marker"
@@ -731,18 +754,25 @@ emit passcli_argv_has_token "$passcli_argv_has_token"
 emit passcli_record_has_token "$passcli_record_has_token"
 emit passcli_duplicate_keys "$passcli_duplicate_keys"
 
-# Nothing the renderer can leave behind may hold the token value.
+# Nothing the renderer can leave behind may hold the token value. The scan
+# covers dotfiles and subdirectories as well, and a symlink is reported
+# rather than read through.
 out_token_leak=0
 out_token_file=none
-for candidate in "$out"/*; do
-  if [ -f "$candidate" ]; then
-    file_has_token "$candidate"
-    if [ "$has_token" = 1 ]; then
-      out_token_leak=1
-      out_token_file=${candidate##*/}
-    fi
+while IFS= read -r candidate; do
+  [ -n "$candidate" ] || continue
+  if [ -L "$candidate" ]; then
+    out_token_leak=1
+    out_token_file=${candidate##*/}
+    continue
   fi
-done
+  [ -f "$candidate" ] || continue
+  file_has_token "$candidate"
+  if [ "$has_token" = 1 ]; then
+    out_token_leak=1
+    out_token_file=${candidate##*/}
+  fi
+done < <(find "$out" -mindepth 1)
 emit out_token_leak "$out_token_leak"
 emit out_token_file "$out_token_file"
 
@@ -819,6 +849,7 @@ published=NO
 if [ "$report_file_present" = 1 ] && [ "${allowed:-}" = 1 ] \
   && [ "$frames_lines" = 1 ] && [ "$frames_marker" = 1 ] \
   && [ "$passcli_marker" = 1 ] && [ "$passcli_evidence_ok" = 1 ] \
+  && [ "$renderer_report_duplicate_keys" = 0 ] \
   && [ "$record_present" = 1 ] && [ "$record_duplicate_keys" = 0 ] \
   && [ "${collector_uid:-}" = 0 ] \
   && [ "$record_unit" = "$unit" ] && [ -z "$record_job" ] \

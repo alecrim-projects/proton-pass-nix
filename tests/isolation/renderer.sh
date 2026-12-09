@@ -182,6 +182,7 @@ unescape_mp() { # value
 read_mountinfo() {
   mi_id=()
   mi_parent=()
+  mi_rootfield=()
   mi_mp=()
   mi_opts=()
   mi_fstype=()
@@ -192,6 +193,7 @@ read_mountinfo() {
     rest=${rest#* }
     mi_parent+=("${rest%% *}")
     rest=${rest#* }
+    mi_rootfield+=("${rest%% *}")   # field 4: the mount's root within its fs
     rest=${rest#* }
     rest=${rest#* }
     raw_mp=${rest%% *}
@@ -238,9 +240,8 @@ find_root() {
     fi
     i=$((i + 1))
   done
-  if [ -z "$mi_root" ] && [ "$count" -gt 0 ]; then
-    mi_root=0
-  fi
+  # No fallback: if no mount has a parent outside this table, there is no
+  # usable namespace root and the check must fail closed rather than guess.
 }
 
 # Whether a mount point is the path itself or one of its ancestors.
@@ -260,9 +261,10 @@ prefix_match() { # mount point, path
 # The mount the kernel resolves for a path: the tree of mount_id and parent_id
 # links is walked from the root of the namespace, and at each step the child
 # whose mount point is the path or an ancestor of it is entered. Among siblings
-# the shortest mount point wins, because a deeper sibling can only have been
-# mounted before the shallower one and is therefore buried under it; an
-# overmount of the same mount point is a child of the mount it covers, so the
+# the shortest mount point wins: a lookup in the parent mount crosses into the
+# shallower child mount before it can reach deeper dentries in that mount, so
+# the shallower one is the visible one and the deeper one is buried under it.
+# An overmount of the same mount point is a child of the mount it covers, so the
 # walk reaches it and stops on the newest one.
 #
 # Every mount whose mount point covers the path and that the walk did not
@@ -281,12 +283,19 @@ cover_mount() { # path
   cover_opts=
   cover_fstype=
   cover_sbopts=
+  cover_rootfield=
   cover_chain=()
   hidden_count=0
   hidden_mp=
 
   cur=$mi_root
   if [ -z "$cur" ]; then
+    return
+  fi
+  # The root mount must actually cover the target; otherwise the walk below
+  # has no starting point and must not guess.
+  prefix_match "${mi_mp[$cur]}" "$target"
+  if [ "$match" != 1 ]; then
     return
   fi
   cover_chain+=("$cur")
@@ -313,6 +322,17 @@ cover_mount() { # path
     if [ -z "$best" ]; then
       break
     fi
+    # Fail closed if the depth cap is reached with a matching child still
+    # present: returning the last entered mount would hide a deeper mask.
+    if [ "$steps" -eq 64 ]; then
+      cover_mp=
+      cover_opts=
+      cover_fstype=
+      cover_sbopts=
+      cover_rootfield=
+      cover_chain=()
+      return
+    fi
     cur=$best
     cover_chain+=("$cur")
   done
@@ -321,6 +341,7 @@ cover_mount() { # path
   cover_opts=${mi_opts[$cur]}
   cover_fstype=${mi_fstype[$cur]}
   cover_sbopts=${mi_sbopts[$cur]}
+  cover_rootfield=${mi_rootfield[$cur]}
 
   i=0
   while [ "$i" -lt "${#mi_id[@]}" ]; do
@@ -380,9 +401,10 @@ mode_denied=0
 mode_of() { # path
   mode_value=unknown
   mode_denied=0
-  printed=$(stat -c %a "$1" 2> /dev/null) || printed=
-  if [ -n "$printed" ]; then
-    mode_value=$printed
+  status=0
+  message=$(LC_ALL=C stat -c %a -- "$1" 2>&1) || status=$?
+  if [ "$status" -eq 0 ]; then
+    mode_value=$message
     while :; do
       case "$mode_value" in
         0?*) mode_value=${mode_value#0} ;;
@@ -391,9 +413,8 @@ mode_of() { # path
     done
     return
   fi
-  message=$(LC_ALL=C stat -c %a "$1" 2>&1) || true
   case "$message" in
-    *'Permission denied'*) mode_denied=1 ;;
+    *': Permission denied'*) mode_denied=1 ;;
   esac
 }
 
@@ -513,6 +534,12 @@ elif [ -z "$issuer_uid" ] || [ -z "$issuer_gid" ]; then
   # check refuses rather than passing on the parts it can see.
   identity_ok=0
   reason='the issuer identity is unknown'
+elif case "$issuer_uid" in *[!0-9]*) true ;; *) false ;; esac; then
+  identity_ok=0
+  reason='the issuer uid is not a number'
+elif case "$issuer_gid" in *[!0-9]*) true ;; *) false ;; esac; then
+  identity_ok=0
+  reason='the issuer gid is not a number'
 elif [ "$uid_real" = "$issuer_uid" ] || [ "$uid_eff" = "$issuer_uid" ] \
   || [ "$uid_saved" = "$issuer_uid" ] || [ "$uid_fs" = "$issuer_uid" ]; then
   identity_ok=0
@@ -560,6 +587,7 @@ for canary in "${canaries[@]}"; do
     emit "canary${index}_fstype" ''
     emit "canary${index}_opts" ''
     emit "canary${index}_sbopts" ''
+    emit "canary${index}_rootfield" ''
     emit "canary${index}_opts_ro" ''
     emit "canary${index}_sbopts_ro" ''
     emit "canary${index}_mp_mode" ''
@@ -580,6 +608,7 @@ for canary in "${canaries[@]}"; do
   emit "canary${index}_fstype" "$cover_fstype"
   emit "canary${index}_opts" "$cover_opts"
   emit "canary${index}_sbopts" "$cover_sbopts"
+  emit "canary${index}_rootfield" "$cover_rootfield"
   opts_has_word "$cover_opts" ro
   cover_opts_ro=$opts_has
   emit "canary${index}_opts_ro" "$cover_opts_ro"
@@ -599,12 +628,41 @@ for canary in "${canaries[@]}"; do
     cover_ro=1
   fi
 
+  # Under EACCES the renderer cannot read the mount point, so the mount table
+  # is the whole proof. A real InaccessiblePaths mask is a bind mount of a node
+  # under the runtime directory's inaccessible tree, so its field-4 root is not
+  # "/" and it carries nosuid, nodev and noexec. A plain host tmpfs or a
+  # TemporaryFileSystem=...:ro has root "/" and lacks at least one of those, so
+  # it is refused here even though it is a read-only tmpfs.
+  opts_complete=0
+  opts_has_word "$cover_opts" nosuid
+  nosuid=$opts_has
+  opts_has_word "$cover_opts" nodev
+  nodev=$opts_has
+  opts_has_word "$cover_opts" noexec
+  noexec=$opts_has
+  if [ "$nosuid" = 1 ] && [ "$nodev" = 1 ] && [ "$noexec" = 1 ]; then
+    opts_complete=1
+  fi
+  root_ok=1
+  if [ "$cover_rootfield" = "/" ]; then
+    case "$cover_sbopts" in
+      *mode=*)
+        m=${cover_sbopts##*mode=}
+        m=${m%%,*}
+        if [ -n "$m" ] && [ "$m" != "0" ] && [ "$m" != "0000" ]; then
+          root_ok=0
+        fi
+        ;;
+    esac
+  fi
+
   # The mode of the mount point is the third piece of evidence and the only one
   # that needs the path to be reachable. When stat was denied the mount table
   # is the whole evidence, and the check refuses only on what it can see.
   mode_ok=0
   if [ "$mode_denied" = 1 ]; then
-    if [ "$cover_ro" = 1 ]; then
+    if [ "$cover_ro" = 1 ] && [ "$opts_complete" = 1 ] && [ "$root_ok" = 1 ]; then
       mode_ok=1
     fi
   elif [ "$mode_value" = 0 ]; then

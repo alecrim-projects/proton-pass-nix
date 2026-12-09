@@ -26,7 +26,13 @@ if [ -n "${PROTON_PASS_PERSONAL_ACCESS_TOKEN:-}" ]; then
     | sha256sum | cut -d ' ' -f 1)
 fi
 
-argv_hex=$(printf '%s' "$*" | od -An -v -tx1 | tr -d ' \n')
+# Each argument is encoded separately, followed by a NUL byte, so argument
+# boundaries survive even when an argument contains a space or a newline.
+argv_hex=
+for arg in "$@"; do
+  part=$(printf '%s' "$arg" | od -An -v -tx1 | tr -d ' \n')
+  argv_hex=${argv_hex}${part}00
+done
 
 {
   printf 'uid=%s\n' "$(id -u)"
