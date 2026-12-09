@@ -13,6 +13,8 @@
 let
   inherit (pkgs) lib;
 
+  # Paths that are never repository content. Kept in sync with the checker's
+  # own walk in tests/no-regex.sh.
   notContent = lib.fileset.unions (map
     (name: lib.fileset.maybeMissing (src + "/${name}"))
     [
@@ -20,11 +22,34 @@ let
       ".codegraph"
       "target"
       ".direnv"
+      ".aws"
+      ".agents"
+      ".codex"
+      "__pycache__"
+      ".pytest_cache"
     ]);
+
+  # Gitignored local artefacts and credential files (.gitignore). These must
+  # never reach /nix/store through a local run (mode 0444, world-readable)
+  # and must not be scanned. A new top-level file that is none of these is
+  # still scanned by default.
+  isArtefact = name:
+    name == ".DS_Store"
+    || name == "result"
+    || lib.hasPrefix "result-" name
+    || (lib.hasPrefix ".env" name && name != ".env.example" && name != ".env.sample")
+    || lib.hasSuffix ".token" name
+    || lib.hasSuffix ".pat" name
+    || lib.hasSuffix "~" name
+    || lib.hasSuffix ".swp" name
+    || lib.hasSuffix ".swo" name;
 
   tree = lib.fileset.toSource {
     root = src;
-    fileset = lib.fileset.difference src notContent;
+    fileset = lib.fileset.intersection
+      (lib.fileset.difference src notContent)
+      (lib.fileset.fileFilter (file:
+        file.type == "regular" && !isArtefact file.name) src);
   };
 in
 pkgs.runCommand "proton-pass-no-regex" { } ''

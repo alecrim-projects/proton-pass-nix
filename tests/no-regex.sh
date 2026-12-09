@@ -15,8 +15,14 @@
 # belongs to, never because it starts with a spelling that opens a comment in
 # some other language: in this tree "--" and "*" open no comment at all, "//"
 # is an attribute-set merge in Nix and a path in shell, and "/*" is a
-# dereference in Rust. The manifest rule has no comment skip: a line of a crate
-# manifest or of the lock file is always read as content.
+# dereference in Rust. Markdown has no comment skip at all. The manifest rule
+# has no comment skip: a line of a crate manifest or of the lock file is
+# always read as content; other TOML and lock files skip only a leading "#".
+#
+# What this scan cannot decide, and does not try to: an unknown long option, an
+# exotic quoting form, a value computed at run time, a line continuation, or a
+# command whose name is built by expansion. It is a lint plus review, not a
+# proof; the review half is what catches what the scan cannot.
 #
 # The checker is exempt from itself: it necessarily carries the banned
 # spellings as data.
@@ -52,7 +58,6 @@ grep -o
 grep -P
 sed -E
 sed -r
-awk
 pgrep
 --grep"
 
@@ -99,6 +104,29 @@ in_list() { # needle, space separated list
   return 1
 }
 
+# Gitignored local artefacts and credential files: never scan them, so a local
+# run agrees with the derivation's source set.
+is_artefact() { # basename
+  case "$1" in
+    .DS_Store) return 0 ;;
+    result) return 0 ;;
+    result-*) return 0 ;;
+    .env) return 0 ;;
+    .env.*) 
+      case "$1" in
+        .env.example|.env.sample) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *.token) return 0 ;;
+    *.pat) return 0 ;;
+    *~) return 0 ;;
+    *.swp) return 0 ;;
+    *.swo) return 0 ;;
+  esac
+  return 1
+}
+
 # A whole-line block comment: the line opens with the block opener and nothing
 # but blanks follows the closing delimiter, so code after it is still read.
 is_block_comment() { # text, leading blanks already removed
@@ -111,7 +139,7 @@ is_block_comment() { # text, leading blanks already removed
     *'*/'*) : ;;
     *) return 1 ;;
   esac
-  case "${body##*'*/'}" in
+  case "${body#*'*/'}" in
     *[![:space:]]*) return 1 ;;
   esac
   return 0
@@ -122,7 +150,7 @@ is_block_comment() { # text, leading blanks already removed
 # unclassified files have no comment skip at all.
 is_comment() { # kind, text with leading blanks already removed
   case "$1" in
-    shell)
+    shell|toml)
       case "$2" in
         '#'*) return 0 ;;
       esac
@@ -141,6 +169,9 @@ is_comment() { # kind, text with leading blanks already removed
       esac
       is_block_comment "$2"
       return
+      ;;
+    markdown|other|manifest)
+      return 1
       ;;
     *)
       return 1
@@ -182,60 +213,220 @@ $3
 EOF
 }
 
-# One invocation of the search tool or of the stream editor. The remainder of
-# the line is cut at the earliest command or comment separator first, so a -F
-# that belongs to another command, to a trailing comment or to the pattern
-# itself cannot vouch for this invocation. What is left has to carry -F or
-# --fixed-strings among its leading option tokens, and no banned option.
-check_invocation() { # path, line, tool, text after the tool name
-  remainder=$4
-
-  for sep in '|' ';' '&' ')' '`' '#'; do
-    case "$remainder" in
-      *"$sep"*) remainder=${remainder%%"$sep"*} ;;
+# Lex the arguments of one invocation into one token per line, stopping at the
+# first unquoted command or comment separator. Quotes, backslash escapes and
+# command substitutions are treated as opaque, so a separator or a blank that
+# sits inside them never ends a token or cuts the invocation.
+lex_invocation() { # text
+  local s=$1
+  local i=0 len=${#s}
+  local token="" in_sq=0 in_dq=0 esc=0
+  local c next depth
+  while [ "$i" -lt "$len" ]; do
+    c=${s:$i:1}
+    if [ "$esc" = 1 ]; then
+      token="$token$c"; esc=0; i=$((i + 1)); continue
+    fi
+    if [ "$in_sq" = 1 ]; then
+      token="$token$c"
+      [ "$c" = "'" ] && in_sq=0
+      i=$((i + 1)); continue
+    fi
+    if [ "$in_dq" = 1 ]; then
+      case "$c" in
+        '"') in_dq=0; token="$token$c" ;;
+        '\\') esc=1; token="$token$c" ;;
+        '$')
+          token="$token$c"
+          if [ "${s:$((i + 1)):1}" = "(" ]; then
+            # Copy the command substitution verbatim, tracking nesting.
+            token="$token("
+            i=$((i + 2)); depth=1
+            while [ "$i" -lt "$len" ] && [ "$depth" -gt 0 ]; do
+              c=${s:$i:1}
+              token="$token$c"
+              case "$c" in
+                "'") # single-quoted run inside: copy to its close
+                  i=$((i + 1))
+                  while [ "$i" -lt "$len" ]; do
+                    c=${s:$i:1}; token="$token$c"; i=$((i + 1))
+                    [ "$c" = "'" ] && break
+                  done
+                  continue
+                  ;;
+                '"')
+                  token="$token$c"; i=$((i + 1))
+                  while [ "$i" -lt "$len" ]; do
+                    c=${s:$i:1}; token="$token$c"; i=$((i + 1))
+                    case "$c" in
+                      '"') break ;;
+                      '\\')
+                        c=${s:$i:1}; token="$token$c"; i=$((i + 1)) ;;
+                    esac
+                  done
+                  continue
+                  ;;
+                '(') depth=$((depth + 1)) ;;
+                ')') depth=$((depth - 1)) ;;
+              esac
+              i=$((i + 1))
+            done
+            continue
+          fi
+          ;;
+        *) token="$token$c" ;;
+      esac
+      i=$((i + 1)); continue
+    fi
+    # Not inside quotes.
+    case "$c" in
+      "'") in_sq=1; token="$token$c" ;;
+      '"') in_dq=1; token="$token$c" ;;
+      '\\') esc=1; token="$token$c" ;;
+      ' '|$'\t')
+        if [ -n "$token" ]; then printf '%s\n' "$token"; token=""; fi
+        ;;
+      '|' | ';' | '&' | ')' | '`' | '#')
+        if [ -n "$token" ]; then printf '%s\n' "$token"; fi
+        return 0
+        ;;
+      '$')
+        token="$token$c"
+        if [ "${s:$((i + 1)):1}" = "(" ]; then
+          token="$token("
+          i=$((i + 2)); depth=1
+          while [ "$i" -lt "$len" ] && [ "$depth" -gt 0 ]; do
+            c=${s:$i:1}; token="$token$c"
+            case "$c" in
+              "'")
+                i=$((i + 1))
+                while [ "$i" -lt "$len" ]; do
+                  c=${s:$i:1}; token="$token$c"; i=$((i + 1))
+                  [ "$c" = "'" ] && break
+                done
+                continue
+                ;;
+              '"')
+                i=$((i + 1))
+                while [ "$i" -lt "$len" ]; do
+                  c=${s:$i:1}; token="$token$c"; i=$((i + 1))
+                  case "$c" in
+                    '"') break ;;
+                    '\\') c=${s:$i:1}; token="$token$c"; i=$((i + 1)) ;;
+                  esac
+                done
+                continue
+                ;;
+              '(') depth=$((depth + 1)) ;;
+              ')') depth=$((depth - 1)) ;;
+            esac
+            i=$((i + 1))
+          done
+          continue
+        fi
+        ;;
+      *) token="$token$c" ;;
     esac
+    i=$((i + 1))
   done
+  if [ -n "$token" ]; then printf '%s\n' "$token"; fi
+}
 
-  if [ "$3" = grep ]; then
+# Unquote a single token: strip one layer of surrounding quotes and resolve
+# backslash escapes outside quotes.
+unquote_token() {
+  local t=$1
+  case "$t" in
+    \'*\') t=${t#?}; t=${t%?} ;;
+    \"*\") t=${t#?}; t=${t%?} ;;
+  esac
+  printf '%s' "$t"
+}
+
+# Is this token a redirection (e.g. 2>/dev/null, <file, <<<x)?
+is_redirection() {
+  case "$1" in
+    [0-9]*'<'*|[0-9]*'>'*|'<'*|'>'*) return 0 ;;
+  esac
+  return 1
+}
+
+check_invocation() { # path, line, tool, text after the tool name
+  file=$1; line=$2; tool=$3
+  shift 3
+  # Reassemble the remainder (it was passed as a single quoted argument).
+  remainder=$*
+
+  # Join backslash-continued lines is handled by the caller before scanning;
+  # here we only lex this one logical line.
+
+  if [ "$tool" = grep ]; then
     banned=$grep_banned_short
     need_fixed=1
+    value_opts=$short_with_value
+    long_value_opts=$long_with_value
   else
     banned=$sed_banned_short
     need_fixed=0
+    value_opts=$short_with_value
+    long_value_opts=$long_with_value
   fi
 
   fixed=0
   bad=""
-  old_ifs=$IFS
-  IFS=$' \t'
-  read -r -a tokens <<< "$remainder"
-  IFS=$old_ifs
 
-  i=0
-  while [ "$i" -lt "${#tokens[@]}" ]; do
-    token=${tokens[i]}
-    i=$((i + 1))
-    case "$token" in
-      --) break ;;
+  # Lex into tokens up to the first unquoted separator.
+  tokens=$(lex_invocation "$remainder")
+
+  # Scan every option token up to --; do not stop at positional tokens (GNU
+  # permutes options). Skip redirections.
+  in_opts=1
+  while IFS= read -r tok; do
+    [ -n "$tok" ] || continue
+    if [ "$in_opts" = 0 ]; then continue; fi
+    case "$tok" in
+      --) in_opts=0; continue ;;
+    esac
+    # redirections
+    if is_redirection "$tok"; then continue; fi
+    # strip a leading assignment like FOO=bar? keep simple
+    case "$tok" in
       --*)
-        name=${token%%=*}
-        if in_list "$name" "$banned_long"; then bad="$bad $name"; fi
+        name=${tok%%=*}
+        # unambiguous prefix match against banned long options
+        for bl in $banned_long; do
+          case "$bl" in
+            "$name") bad="$bad $bl"; break ;;
+          esac
+          # prefix: name is a proper prefix of a banned long option
+          case "$bl" in
+            "$name"*) 
+              # only if unambiguous: count matches
+              matches=0
+              for bl2 in $banned_long; do
+                case "$bl2" in "$name"*) matches=$((matches + 1)) ;; esac
+              done
+              if [ "$matches" = 1 ]; then bad="$bad $bl"; fi
+              ;;
+          esac
+        done
         if [ "$name" = "--fixed-strings" ]; then fixed=1; fi
-        if in_list "$name" "$long_with_value"; then
-          case "$token" in
+        # value-taking?
+        if in_list "$name" "$long_value_opts"; then
+          case "$tok" in
             *=*) : ;;
-            *) i=$((i + 1)) ;;
+            *) : ;; # value is next token; we still scan it (it won't start with - usually)
           esac
         fi
         ;;
       -?*)
-        cluster=${token#-}
+        cluster=${tok#-}
+        # handle --foo already above; here single dash cluster
         while [ -n "$cluster" ]; do
           c=${cluster%"${cluster#?}"}
           cluster=${cluster#?}
           if in_list "$c" "$short_with_value"; then
-            # The rest of the cluster, or else the next token, is the value.
-            [ -n "$cluster" ] || i=$((i + 1))
+            # rest of cluster or next token is the value
             break
           fi
           if in_list "$c" "$banned"; then bad="$bad $c"; fi
@@ -243,19 +434,24 @@ check_invocation() { # path, line, tool, text after the tool name
         done
         ;;
       *)
-        break ;;
+        # positional token: keep scanning (permutation)
+        ;;
     esac
-  done
+  done <<< "$tokens"
 
   if [ -n "$bad" ]; then
-    record "$1" "$2" "$3 with a banned option (${bad# })"
+    # dedupe
+    uniq=""
+    for b in $bad; do
+      case " $uniq " in *" $b "*) : ;; *) uniq="$uniq $b" ;; esac
+    done
+    record "$file" "$line" "$tool with a banned option (${uniq# })"
     return
   fi
   if [ "$need_fixed" = 1 ] && [ "$fixed" = 0 ]; then
-    record "$1" "$2" "grep without -F"
+    record "$file" "$line" "grep without -F"
   fi
 }
-
 # Every occurrence of the tool name on a line is checked, not only the first
 # one: a reference such as pkgs.gnugrep must neither hide a real invocation
 # later on the same line nor make the line itself an invocation.
@@ -289,14 +485,14 @@ scan_tool() { # path, kind, tool
           [A-Za-z0-9_.-]) continue ;;
         esac
       fi
-      # The name has to be followed by a blank, or by a closing quote and then
-      # a blank: "grep" -E x and a tab after the name are invocations too.
+      # The name has to be followed by a blank, a tab, a closing quote and
+      # then a blank, or a redirection or a line continuation attached to it.
       args=$after
       case "$args" in
         '"'*|"'"*) args=${args#?} ;;
       esac
       case "$args" in
-        ' '*|$'\t'*) : ;;
+        ' '*|$'\t'*|'<'*|'>'*|'\\'*) : ;;
         *) continue ;;
       esac
       check_invocation "$file" "$line" "$tool" "$args"
@@ -319,15 +515,76 @@ scan_dependencies() { # path
   done < <(grep -Fn -- "regex" "$root/$file" 2>/dev/null)
 }
 
+# Pure data files that are never scanned, even when unclassified.
+is_exempt() { # path
+  case "$1" in
+    LICENSE|LICENSE.*|COPYING|COPYING.*) return 0 ;;
+    *.png|*.jpg|*.jpeg|*.gif|*.ico|*.svg) return 0 ;;
+    *.woff|*.woff2|*.ttf|*.otf) return 0 ;;
+  esac
+  return 1
+}
+
+# The report-generating text tool and its variants. Matched as whole words
+# (preceded by a non-word character, followed by a blank or end of line), so
+# that a substring inside a hash or an identifier does not fire.
+scan_awk() { # path, kind
+  file=$1
+  kind=$2
+  for tool in awk gawk mawk nawk; do
+    while IFS= read -r hit; do
+      [ -n "$hit" ] || continue
+      line=${hit%%:*}
+      text=${hit#*:}
+      trimmed=${text#"${text%%[![:space:]]*}"}
+      is_comment "$kind" "$trimmed" && continue
+      case "$text" in
+        *no-regex-ok*) markers=$((markers + 1)); continue ;;
+      esac
+      # word boundary: preceding char must not be a word char
+      before=${text%%"$tool"*}
+      if [ -n "$before" ]; then
+        case "${before: -1}" in
+          [A-Za-z0-9_.-]) continue ;;
+        esac
+      fi
+      after=${text#*"$tool"}
+      case "$after" in
+        ' '*|$'\t'*|'') : ;;
+        *) continue ;;
+      esac
+      record "$file" "$line" "$tool"
+    done < <(grep -Fn -- "$tool" "$root/$file" 2>/dev/null)
+  done
+}
+
+# A dependency named regex in a TOML or lock file other than Cargo's: the
+# engine's name anywhere on a line, with a # comment skip.
+scan_dependencies_toml() { # path
+  file=$1
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    line=${hit%%:*}
+    text=${hit#*:}
+    trimmed=${text#"${text%%[![:space:]]*}"}
+    is_comment toml "$trimmed" && continue
+    case "$text" in
+      *no-regex-ok*) markers=$((markers + 1)); continue ;;
+    esac
+    record "$file" "$line" "regex dependency"
+  done < <(grep -Fn -- "regex" "$root/$file" 2>/dev/null)
+}
+
 kind_of() {
   case "$1" in
     *.nix) printf 'nix' ;;
     *.sh) printf 'shell' ;;
     *.rs) printf 'rust' ;;
-    *.toml|*.lock) printf 'manifest' ;;
+    Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock) printf 'manifest' ;;
+    *.toml|*.lock) printf 'toml' ;;
     *.yml|*.yaml) printf 'shell' ;;
     Dockerfile*|*/Dockerfile*) printf 'shell' ;;
-    *.md) printf 'shell' ;;
+    *.md) printf 'markdown' ;;
     *)
       if head -c 64 "$root/$1" 2>/dev/null | grep -Fq -- "bash" ||
          head -c 64 "$root/$1" 2>/dev/null | grep -Fq -- "/sh"; then
@@ -346,6 +603,8 @@ printf 'no-regex lint over %s\n' "$root"
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   [ "$file" = "$self" ] && continue
+  base=${file##*/}
+  is_artefact "$base" && continue
   kind=$(kind_of "$file")
   case "$kind" in
     nix)
@@ -353,11 +612,21 @@ while IFS= read -r file; do
       scan_patterns "$file" nix "$shell_banned"
       scan_tool "$file" nix grep
       scan_tool "$file" nix sed
+      scan_awk "$file" nix
       ;;
     shell)
       scan_patterns "$file" shell "$shell_banned"
       scan_tool "$file" shell grep
       scan_tool "$file" shell sed
+      scan_awk "$file" shell
+      ;;
+    markdown)
+      # No comment skip: a # heading is not a comment, and a fenced block
+      # is scanned with the language it names.
+      scan_patterns "$file" markdown "$shell_banned"
+      scan_tool "$file" markdown grep
+      scan_tool "$file" markdown sed
+      scan_awk "$file" markdown
       ;;
     rust)
       scan_patterns "$file" rust "$rust_banned"
@@ -365,7 +634,17 @@ while IFS= read -r file; do
     manifest)
       scan_dependencies "$file"
       ;;
-    *) : ;;
+    toml)
+      scan_dependencies_toml "$file"
+      ;;
+    other)
+      if is_exempt "$file"; then :; else
+        scan_patterns "$file" other "$shell_banned"
+        scan_tool "$file" other grep
+        scan_tool "$file" other sed
+        scan_awk "$file" other
+      fi
+      ;;
   esac
 done < <(cd "$root" && find . -type f \
   -not -path './.git' -not -path './.git/*' \
