@@ -41,6 +41,9 @@ pub enum TokenError {
     WrongPrefix,
     WrongSeparatorCount,
     WrongTokenLength,
+    /// The bytes after the tag carry something that is not an ASCII graphic
+    /// character: a control byte, DEL, a space or a byte outside ASCII.
+    InvalidSuffix,
     InvalidKeyEncoding,
     InvalidId,
 }
@@ -52,9 +55,10 @@ impl Token {
     /// The shape is checked in a fixed order, and each failure has its own
     /// variant: the length of the input, then the presence of exactly one
     /// `::` and no other colon, then the `pst_` tag, then exactly
-    /// `TOKEN_SUFFIX_BYTES` bytes after it, then an unpadded URL-safe base64
-    /// key. The stored value is the bare token: the assignment prefix is
-    /// accepted on input and never kept.
+    /// `TOKEN_SUFFIX_BYTES` bytes after it, then the ASCII graphic alphabet of
+    /// those bytes, then an unpadded URL-safe base64 key. The stored value is
+    /// the bare token: the assignment prefix is accepted on input and never
+    /// kept.
     pub fn parse(raw: &str) -> Result<Token, TokenError> {
         if raw.is_empty() {
             return Err(TokenError::Empty);
@@ -76,6 +80,15 @@ impl Token {
         }
         if left.len() != TOKEN_PREFIX.len() + TOKEN_SUFFIX_BYTES {
             return Err(TokenError::WrongTokenLength);
+        }
+        // The suffix is opaque, but it is not arbitrary: every one of its bytes
+        // is an ASCII graphic character. That refuses NUL — which would make
+        // the child's environment fail at spawn time instead of here — every
+        // control byte, DEL, the space the shell this replaces also excludes,
+        // and every byte outside ASCII. The index is the length of a tag made
+        // of ASCII bytes, so the slice always falls on a character boundary.
+        if !left[TOKEN_PREFIX.len()..].bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(TokenError::InvalidSuffix);
         }
         if !is_unpadded_base64url(right) {
             return Err(TokenError::InvalidKeyEncoding);
@@ -115,9 +128,12 @@ pub fn is_safe_pat_id(id: &str) -> bool {
     if id.as_bytes()[0] == b'-' {
         return false;
     }
-    // A control byte, a NUL and any ASCII whitespace would end or split an
-    // argument; everything else is opaque.
-    id.chars().all(|character| !character.is_ascii_control() && !character.is_ascii_whitespace())
+    // A control character, a NUL and any whitespace would end or split an
+    // argument, or reach a terminal as a sequence. The classes are the Unicode
+    // ones on purpose: an ASCII-only test lets a C1 control (U+0080 to U+009F,
+    // the 8-bit CSI U+009B among them) and a Unicode separator (U+00A0,
+    // U+2028, U+2029) through. Everything else is opaque.
+    id.chars().all(|character| !character.is_control() && !character.is_whitespace())
 }
 
 /// Split a value at its single `::`.
@@ -148,11 +164,46 @@ fn split_once(value: &str) -> Result<(&str, &str), TokenError> {
 }
 
 /// Whether a key is unpadded URL-safe base64: the `A-Za-z0-9-_` alphabet, not
-/// empty, and of a length that some unpadded encoding has.
+/// empty, of a length that some unpadded encoding has, and canonical — the
+/// bits an unpadded encoding leaves over in the last character carry no data.
 fn is_unpadded_base64url(key: &str) -> bool {
-    !key.is_empty()
-        && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        && key.len() % 4 != 1
+    let bytes = key.as_bytes();
+    let Some(last) = bytes.last() else {
+        return false;
+    };
+    if bytes.len() % 4 == 1 {
+        return false;
+    }
+    if !bytes.iter().all(|byte| base64url_value(*byte).is_some()) {
+        return false;
+    }
+    // A key two characters longer than a whole group encodes one byte and
+    // leaves four bits over; three characters encode two bytes and leave two.
+    // An encoder writes those bits as zero, so a key that does not is not the
+    // output of one: it decodes to the same bytes as its canonical form while
+    // being a different string.
+    let leftover = match bytes.len() % 4 {
+        2 => 0b0000_1111,
+        3 => 0b0000_0011,
+        _ => 0,
+    };
+    match base64url_value(*last) {
+        Some(value) => value & leftover == 0,
+        None => false,
+    }
+}
+
+/// The six bits a URL-safe base64 character carries, or `None` for a byte
+/// outside the alphabet.
+fn base64url_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +223,23 @@ mod tests {
 
     fn token() -> String {
         format!("{TOKEN_PREFIX}{}::{}", left(), key())
+    }
+
+    /// A suffix of exactly `TOKEN_SUFFIX_BYTES` bytes that carries `hostile`
+    /// at byte `position` and `a` everywhere else.
+    fn suffix_with(hostile: &str, position: usize) -> String {
+        let filler = TOKEN_SUFFIX_BYTES - hostile.len();
+        assert!(position <= filler, "the hostile run has to fit in the suffix");
+        let value = format!("{}{hostile}{}", "a".repeat(position), "a".repeat(filler - position));
+        assert_eq!(value.len(), TOKEN_SUFFIX_BYTES);
+        value
+    }
+
+    /// Every position worth trying for a hostile run of `hostile.len()` bytes:
+    /// the first one, one in the middle and the last one.
+    fn positions(hostile: &str) -> [usize; 3] {
+        let filler = TOKEN_SUFFIX_BYTES - hostile.len();
+        [0, filler / 2, filler]
     }
 
     #[test]
@@ -267,12 +335,81 @@ mod tests {
             assert_eq!(Token::parse(&raw).err(), Some(TokenError::WrongTokenLength), "for {length}");
         }
 
-        // The rule counts bytes: sixty-four bytes that are not ASCII are still
-        // sixty-four bytes, and no alphabet is claimed for them.
+        // Sixty-four bytes of ASCII graphic characters are sixty-four bytes.
+        let raw = format!("{TOKEN_PREFIX}{}::{key}", left());
+        assert!(Token::parse(&raw).is_ok());
+    }
+
+    #[test]
+    fn every_suffix_byte_is_an_ascii_graphic_character() {
+        // The whole graphic range, in the first, a middle and the last
+        // position of the suffix.
+        let key = key();
+        for byte in 0x21u8..=0x7e {
+            if byte == b':' {
+                // A colon in the suffix is not judged here: the separator check
+                // above counts a third colon and refuses the value first.
+                continue;
+            }
+            let graphic = (byte as char).to_string();
+            for position in positions(&graphic) {
+                let raw = format!("{TOKEN_PREFIX}{}::{key}", suffix_with(&graphic, position));
+                assert!(Token::parse(&raw).is_ok(), "for {graphic:?} at {position}");
+            }
+        }
+
+        // And the one graphic character that cannot be in the suffix.
+        let raw = format!("{TOKEN_PREFIX}{}::{key}", suffix_with(":", 32));
+        assert_eq!(Token::parse(&raw).err(), Some(TokenError::WrongSeparatorCount));
+    }
+
+    #[test]
+    fn a_suffix_byte_outside_the_graphic_range_is_refused() {
+        let key = key();
+        for hostile in [
+            "\u{0}",     // NUL: the child's environment would refuse it at spawn
+            "\u{1}",     // a C0 control
+            "\u{7f}",    // DEL
+            "\u{1b}",    // ESC, the start of an ANSI sequence
+            "\n",        // LF
+            "\r",        // CR
+            "\t",        // TAB
+            " ",         // the space the shell this replaces also excludes
+            "\u{e9}",    // outside ASCII
+            "\u{4e2d}",  // outside ASCII, three bytes
+            "\u{9b}",    // a C1 control
+            "\u{2028}",  // a Unicode line separator
+        ] {
+            for position in positions(hostile) {
+                let raw = format!("{TOKEN_PREFIX}{}::{key}", suffix_with(hostile, position));
+                assert_eq!(
+                    Token::parse(&raw).err(),
+                    Some(TokenError::InvalidSuffix),
+                    "for {hostile:?} at {position}"
+                );
+            }
+        }
+
+        // Sixty-four bytes that are not ASCII are still sixty-four bytes, and
+        // are refused: no alphabet outside the graphic one is claimed here.
         let wide = "\u{e9}".repeat(32);
         assert_eq!(wide.len(), TOKEN_SUFFIX_BYTES);
         let raw = format!("{TOKEN_PREFIX}{wide}::{key}");
-        assert!(Token::parse(&raw).is_ok());
+        assert_eq!(Token::parse(&raw).err(), Some(TokenError::InvalidSuffix));
+    }
+
+    #[test]
+    fn an_accepted_token_carries_no_byte_a_child_environment_refuses() {
+        // Every byte of an accepted value is graphic ASCII or one of the two
+        // colons of the separator, so a NUL — which would make
+        // `Command::env` fail at spawn time instead of refusing the token —
+        // can never reach the child.
+        let value = token();
+        let parsed = Token::parse(&value).unwrap();
+        let exposed = parsed.expose();
+        assert!(exposed.bytes().all(|byte| byte.is_ascii_graphic() || byte == b':'));
+        assert_eq!(exposed.bytes().filter(|byte| *byte == b':').count(), 2);
+        assert!(!exposed.contains('\u{0}'));
     }
 
     #[test]
@@ -320,6 +457,52 @@ mod tests {
                 "for {length}"
             );
         }
+    }
+
+    #[test]
+    fn a_key_with_non_canonical_trailing_bits_is_refused() {
+        let left = left();
+
+        // Two characters encode one byte and leave four bits over: only the
+        // characters whose value has those four bits clear are canonical.
+        for good in ["A", "Q", "g", "w"] {
+            let raw = format!("{TOKEN_PREFIX}{left}::a{good}");
+            assert!(Token::parse(&raw).is_ok(), "for {good}");
+        }
+        for bad in ["B", "R", "h", "x", "-", "_"] {
+            let raw = format!("{TOKEN_PREFIX}{left}::a{bad}");
+            assert_eq!(
+                Token::parse(&raw).err(),
+                Some(TokenError::InvalidKeyEncoding),
+                "for {bad}"
+            );
+        }
+
+        // Three characters encode two bytes and leave two bits over.
+        for good in ["A", "E", "I", "M", "Q", "U", "Y", "c", "g", "k", "o", "s", "w", "0", "4", "8"] {
+            let raw = format!("{TOKEN_PREFIX}{left}::ab{good}");
+            assert!(Token::parse(&raw).is_ok(), "for {good}");
+        }
+        for bad in ["B", "F", "J", "-", "_"] {
+            let raw = format!("{TOKEN_PREFIX}{left}::ab{bad}");
+            assert_eq!(
+                Token::parse(&raw).err(),
+                Some(TokenError::InvalidKeyEncoding),
+                "for {bad}"
+            );
+        }
+
+        // A whole number of three-byte groups leaves no bits over at all, so
+        // every character of the alphabet may end the key.
+        for last in ["A", "B", "-", "_"] {
+            let raw = format!("{TOKEN_PREFIX}{left}::abc{last}");
+            assert!(Token::parse(&raw).is_ok(), "for {last}");
+        }
+
+        // The forty-three-character key `pat create` produces ends with a
+        // character that carries no leftover bits.
+        let raw = format!("{TOKEN_PREFIX}{left}::{}", "A".repeat(43));
+        assert_eq!(Token::parse(&raw).unwrap().decoded_key_len(), Some(CREATE_KEY_BYTES));
     }
 
     #[test]
@@ -389,6 +572,11 @@ mod tests {
         assert!(is_safe_pat_id(".."));
         assert!(is_safe_pat_id("\u{e9}"));
         assert!(is_safe_pat_id("\u{4e2d}\u{6587}"));
+        // Not every invisible character is a control character or a separator:
+        // a zero-width space and a byte-order mark are neither, and an opaque
+        // id may carry them.
+        assert!(is_safe_pat_id("a\u{200b}b"));
+        assert!(is_safe_pat_id("\u{feff}"));
         assert!(is_safe_pat_id(&"a".repeat(MAX_PAT_ID_BYTES)));
         assert!(is_safe_pat_id(&"a".repeat(128)));
         // The bound counts bytes.
@@ -419,6 +607,20 @@ mod tests {
         assert!(!is_safe_pat_id(&"a".repeat(129)));
         assert!(!is_safe_pat_id(&"\u{e9}".repeat(MAX_PAT_ID_BYTES / 2 + 1)));
         assert!(!is_safe_pat_id(&"\u{e9}".repeat(65)));
+
+        // The classes are the Unicode ones: a C1 control and a Unicode
+        // separator are as hostile as their ASCII counterparts. U+009B is the
+        // 8-bit CSI and U+0085 the next line; an ASCII-only test lets both
+        // through.
+        for hostile in [
+            "\u{80}", "\u{85}", "\u{9b}", "\u{9f}", "\u{a0}", "\u{1680}", "\u{2003}", "\u{2028}",
+            "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+        ] {
+            assert!(!is_safe_pat_id(hostile), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("a{hostile}")), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("{hostile}a")), "for {hostile:?}");
+            assert!(!is_safe_pat_id(&format!("a{hostile}b")), "for {hostile:?}");
+        }
     }
 
     #[test]
