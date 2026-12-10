@@ -77,8 +77,7 @@ banned_long="--extended-regexp --perl-regexp --only-matching --regexp-extended"
 
 # Options that consume the next token. The value is never read as an option, so
 # a pattern that happens to spell -F or -E can neither vouch for nor condemn
-# the invocation that carries it.
-short_with_value="e f m A B C D d"
+# the invocation that carries it. Per-tool tables live in check_invocation.
 long_with_value="--regexp --file --max-count --after-context --before-context --context --devices --directories --binary-files --label --group-separator --exclude --include --exclude-from --include-from --expression"
 
 violations=0
@@ -292,13 +291,23 @@ lex_invocation() { # text
         ;;
       '<' | '>')
         # Redirection: emit the current token, then skip the operator and
-        # its target word so they are not glued onto a preceding option.
+        # its target so they are not glued onto a preceding option. Stop at
+        # any unquoted command or comment separator.
         if [ -n "$token" ]; then printf '%s\n' "$token"; token=""; fi
         i=$((i + 1))
-        # attached target (e.g. </dev/null)
+        # multi-char operators: >>, <<<, <&, >&, <>
+        case "${s:$i:1}${s:$((i + 1)):1}" in
+          '>>'|'<<'|'<&'|'>&'|'<>') i=$((i + 2)) ;;
+          '<<<') i=$((i + 2)) ;;
+        esac
+        # attached target (e.g. </dev/null), stopping at a separator
+        attached=0
         while [ "$i" -lt "$len" ]; do
           c=${s:$i:1}
-          case "$c" in ' '|$'\t') break ;; esac
+          case "$c" in
+            ' '|$'\t'|'|'|';'|'&'|')'|'`'|'#'|'<'|'>') break ;;
+          esac
+          attached=1
           i=$((i + 1))
         done
         # skip whitespace
@@ -306,12 +315,14 @@ lex_invocation() { # text
           c=${s:$i:1}
           case "$c" in ' '|$'\t') i=$((i + 1)) ;; *) break ;; esac
         done
-        # skip the separate target word (e.g. < /dev/null)
-        while [ "$i" -lt "$len" ]; do
-          c=${s:$i:1}
-          case "$c" in ' '|$'\t') break ;; esac
-          i=$((i + 1))
-        done
+        # skip the separate target word only if no attached target was present
+        if [ "$attached" = 0 ]; then
+          while [ "$i" -lt "$len" ]; do
+            c=${s:$i:1}
+            case "$c" in ' '|$'\t'|'|'|';'|'&'|')'|'`'|'#'|'<'|'>') break ;; esac
+            i=$((i + 1))
+          done
+        fi
         continue
         ;;
       '$')
@@ -458,21 +469,31 @@ check_invocation() { # path, line, tool, text after the tool name
 # backslash escapes outside quotes.
 unquote_token() {
   local t=$1
-  case "$t" in
-    \'*\') t=${t#?}; t=${t%?} ;;
-    \"*\") t=${t#?}; t=${t%?} ;;
-  esac
-  # resolve backslash escapes
-  local out="" i=0 c
+  local out="" in_sq=0 in_dq=0 esc=0 i=0 c
   while [ "$i" -lt "${#t}" ]; do
     c=${t:$i:1}
-    if [ "$c" = "\\" ] && [ "$i" -lt $((${#t} - 1)) ]; then
-      out="$out${t:$((i + 1)):1}"
-      i=$((i + 2))
-    else
-      out="$out$c"
-      i=$((i + 1))
+    if [ "$esc" = 1 ]; then
+      out="$out$c"; esc=0; i=$((i + 1)); continue
     fi
+    if [ "$in_sq" = 1 ]; then
+      if [ "$c" = "'" ]; then in_sq=0; else out="$out$c"; fi
+      i=$((i + 1)); continue
+    fi
+    if [ "$in_dq" = 1 ]; then
+      case "$c" in
+        '"') in_dq=0 ;;
+        '\\') esc=1; out="$out$c" ;;
+        *) out="$out$c" ;;
+      esac
+      i=$((i + 1)); continue
+    fi
+    case "$c" in
+      "'") in_sq=1 ;;
+      '"') in_dq=1 ;;
+      '\\') esc=1 ;;
+      *) out="$out$c" ;;
+    esac
+    i=$((i + 1))
   done
   printf '%s' "$out"
 }
@@ -531,6 +552,7 @@ scan_tool() { # path, kind, tool
   done < <(
     # Join backslash-continued lines, keeping the first line's number, so a
     # banned option on a continuation line is not invisible.
+    {
     lineno=0
     pending=
     pending_lineno=0
@@ -542,21 +564,36 @@ scan_tool() { # path, kind, tool
       else
         pending=$pending$raw
       fi
-      # If the accumulated line ends in an odd number of backslashes, it
-      # continues on the next physical line.
-      case "$pending" in
-        *\\)
-          pending=${pending%\\}
-          continue
-          ;;
-      esac
+      # Count trailing backslashes: an odd count continues the line; an
+      # even count (an escaped backslash) does not. A comment line never
+      # continues onto the next physical line, even when it ends in a
+      # backslash.
+      trimmed=${pending#"${pending%%[![:space:]]*}"}
+      if is_comment "$kind" "$trimmed"; then
+        printf '%s:%s\n' "$pending_lineno" "$pending"
+        pending=
+        continue
+      fi
+      odd=0
+      tmp=$pending
+      while :; do
+        case "$tmp" in
+          *\\) odd=$((1 - odd)); tmp=${tmp%\\} ;;
+          *) break ;;
+        esac
+      done
+      if [ "$odd" = 1 ]; then
+        pending=${pending%\\}
+        continue
+      fi
       printf '%s:%s\n' "$pending_lineno" "$pending"
       pending=
     done < "$root/$file"
     if [ -n "$pending" ]; then
       printf '%s:%s\n' "$pending_lineno" "$pending"
     fi
-  ) | grep -F -- "$tool" 2>/dev/null
+  } | grep -F -- "$tool" 2>/dev/null
+)
 }
 
 # A dependency named regex in the crate manifest or the lock file. No line of

@@ -276,8 +276,9 @@ nothing. The check refuses unless all of the following hold:
   `mount_id` and `parent_id`, unescapes the mount point of every line from left
   to right, and walks the tree from the root of the namespace: at each step it
   enters the child whose mount point is the path or an ancestor of it, and
-  among siblings the shortest mount point wins, because a deeper sibling can
-  only have been mounted before the shallower one and is buried under it. An
+  among siblings the shortest mount point wins, because a lookup in the parent
+  mount crosses into the shallower child mount before it can reach deeper
+  dentries in that mount. An
   overmount of the same mount point is a child of the mount it covers, so the
   walk reaches it and stops on the newest one. Every mount that covers the path
   and that the walk did not enter is recorded as hidden, and the longest of
@@ -471,7 +472,9 @@ object; and the typed document, which refuses an unknown field, a duplicate key
 at any depth, a missing field and a wrong scalar type. Content is then validated
 in a fixed order — the set id, the three paths the generation fixes, each file's
 name, owner and group, mode, services and path, the uniqueness of the file
-names, the uniqueness of the destinations, and every grant. Only four modes are
+names, the uniqueness of the destinations, the absence of a destination that
+is a path-component prefix of another or of `base`, and every grant. Only four
+modes are
 accepted: `0400`, `0440`, `0600` and `0640`. A path must be absolute, free of
 control characters — NUL among them, and the Unicode class, so a C1 control is
 refused with the rest — and must have no component that is empty, `.` or `..`,
@@ -519,11 +522,13 @@ output, and no error variant carries input.
 ### The no-regex lint
 
 `tests/no-regex.sh` runs as a derivation through `lib.noRegexCheck` and in CI.
-Its source set is the whole tree minus the four paths that are not repository
-content — `.git`, `.codegraph`, `target` and `.direnv` — as an exclusion
-fileset, and the checker's own walk skips the same four, so a local run and the
-build read the same files and a new top-level file or directory is scanned
-without having to be listed. Each file is classified by name, or by its first
+Its source set is the whole tree minus the paths that are not repository
+content — `.git`, `.codegraph`, `target`, `.direnv`, `.aws`, `.agents`,
+`.codex`, `__pycache__` and `.pytest_cache` at any depth, plus the
+gitignored artefacts and credential names — as an exclusion fileset, and the
+checker's own walk skips the same set, so a local run and the build read the
+same files and a new top-level file or directory is scanned without having to
+be listed. Each file is classified by name, or by its first
 bytes when the name says nothing:
 
 - Nix files: the built-in string match, the built-in string split, the option

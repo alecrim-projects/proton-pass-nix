@@ -211,6 +211,7 @@ hex_to_text() { # hex
 }
 
 # ---- a clean world -----------------------------------------------------
+unit_wait_timeout=0
 systemctl stop 'ppn-iso-render-*' > /dev/null 2>&1
 systemctl stop 'ppn-iso-issuer-*' > /dev/null 2>&1
 systemctl reset-failed 'ppn-iso-render-*' > /dev/null 2>&1
@@ -584,8 +585,10 @@ else
   fi
 
   if ! wait_for_unit_end "$unit"; then
+    unit_wait_timeout=1
     emit unit_wait_timeout 1
   else
+    unit_wait_timeout=0
     emit unit_wait_timeout 0
   fi
 fi
@@ -849,7 +852,7 @@ if [ "$report_file_present" = 1 ] && [ "${allowed:-}" = 1 ] \
   && [ "$passcli_marker" = 1 ] && [ "$passcli_evidence_ok" = 1 ] \
   && [ "$renderer_report_duplicate_keys" = 0 ] \
   && [ "$record_present" = 1 ] && [ "$record_duplicate_keys" = 0 ] \
-  && [ "${unit_wait_timeout:-0}" = 0 ] \
+  && [ "$unit_wait_timeout" = 0 ] \
   && [ "${collector_uid:-}" = 0 ] \
   && [ "$record_unit" = "$unit" ] && [ -z "$record_job" ] \
   && [ "$unit_result" = success ] && [ "$exec_main_code" = exited ] \
