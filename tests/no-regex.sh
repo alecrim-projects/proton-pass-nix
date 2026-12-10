@@ -20,8 +20,8 @@
 # always read as content; other TOML and lock files skip only a leading "#".
 #
 # What this scan cannot decide, and does not try to: an unknown long option, an
-# exotic quoting form, a value computed at run time, a line continuation, or a
-# command whose name is built by expansion. It is a lint plus review, not a
+# exotic quoting form, a value computed at run time, or a command whose name is
+# built by expansion. It is a lint plus review, not a
 # proof; the review half is what catches what the scan cannot.
 #
 # The checker is exempt from itself: it necessarily carries the banned
@@ -72,8 +72,9 @@ regex_"
 grep_banned_short="E o P"
 sed_banned_short="E r"
 
-# The long spellings of the same options.
-banned_long="--extended-regexp --perl-regexp --only-matching --regexp-extended"
+# The long spellings of the same options, per tool.
+banned_long_grep="--extended-regexp --perl-regexp --only-matching"
+banned_long_sed="--regexp-extended"
 
 # Options that consume the next token. The value is never read as an option, so
 # a pattern that happens to spell -F or -E can neither vouch for nor condemn
@@ -234,7 +235,7 @@ lex_invocation() { # text
     if [ "$in_dq" = 1 ]; then
       case "$c" in
         '"') in_dq=0; token="$token$c" ;;
-        '\\') esc=1; token="$token$c" ;;
+        \\) esc=1; token="$token$c" ;;
         '$')
           token="$token$c"
           if [ "${s:$((i + 1)):1}" = "(" ]; then
@@ -259,7 +260,7 @@ lex_invocation() { # text
                     c=${s:$i:1}; token="$token$c"; i=$((i + 1))
                     case "$c" in
                       '"') break ;;
-                      '\\')
+                      \\)
                         c=${s:$i:1}; token="$token$c"; i=$((i + 1)) ;;
                     esac
                   done
@@ -281,7 +282,7 @@ lex_invocation() { # text
     case "$c" in
       "'") in_sq=1; token="$token$c" ;;
       '"') in_dq=1; token="$token$c" ;;
-      '\\') esc=1; token="$token$c" ;;
+      \\) esc=1; token="$token$c" ;;
       ' '|$'\t')
         if [ -n "$token" ]; then printf '%s\n' "$token"; token=""; fi
         ;;
@@ -290,15 +291,23 @@ lex_invocation() { # text
         return 0
         ;;
       '<' | '>')
-        # Redirection: emit the current token, then skip the operator and
-        # its target so they are not glued onto a preceding option. Stop at
-        # any unquoted command or comment separator.
+        # Redirection: if the token accumulated so far is a pure fd number,
+        # it is the IO_NUMBER of the redirection, not an option: drop it.
+        case "$token" in
+          [0-9]*) token="" ;;
+        esac
         if [ -n "$token" ]; then printf '%s\n' "$token"; token=""; fi
-        i=$((i + 1))
-        # multi-char operators: >>, <<<, <&, >&, <>
-        case "${s:$i:1}${s:$((i + 1)):1}" in
-          '>>'|'<<'|'<&'|'>&'|'<>') i=$((i + 2)) ;;
-          '<<<') i=$((i + 2)) ;;
+        # match multi-char operators BEFORE advancing
+        op=${s:$i:3}
+        case "$op" in
+          '<<<') i=$((i + 3)) ;;
+          *)
+            op2=${s:$i:2}
+            case "$op2" in
+              '>>'|'<<'|'<&'|'>&'|'<>') i=$((i + 2)) ;;
+              *) i=$((i + 1)) ;;
+            esac
+            ;;
         esac
         # attached target (e.g. </dev/null), stopping at a separator
         attached=0
@@ -347,7 +356,7 @@ lex_invocation() { # text
                   c=${s:$i:1}; token="$token$c"; i=$((i + 1))
                   case "$c" in
                     '"') break ;;
-                    '\\') c=${s:$i:1}; token="$token$c"; i=$((i + 1)) ;;
+                    \\) c=${s:$i:1}; token="$token$c"; i=$((i + 1)) ;;
                   esac
                 done
                 continue
@@ -381,11 +390,13 @@ check_invocation() { # path, line, tool, text after the tool name
     need_fixed=1
     value_opts="e f m A B C D d"
     long_value_opts="$long_with_value --exclude-dir"
+    banned_long=$banned_long_grep
   else
     banned=$sed_banned_short
     need_fixed=0
     value_opts="e f l"
     long_value_opts="--expression --file --line-length"
+    banned_long=$banned_long_sed
   fi
 
   fixed=0
@@ -481,16 +492,25 @@ unquote_token() {
     fi
     if [ "$in_dq" = 1 ]; then
       case "$c" in
-        '"') in_dq=0 ;;
-        '\\') esc=1; out="$out$c" ;;
-        *) out="$out$c" ;;
+        '"') in_dq=0; out="$out$c"; i=$((i + 1)); continue ;;
+        \\)
+          case "${t:$((i + 1)):1}" in
+            '"'|\\|'$'|'`')
+              i=$((i + 1))
+              out="$out${t:$i:1}"
+              i=$((i + 1))
+              continue
+              ;;
+            *) out="$out$c"; i=$((i + 1)); continue ;;
+          esac
+          ;;
+        *) out="$out$c"; i=$((i + 1)); continue ;;
       esac
-      i=$((i + 1)); continue
     fi
     case "$c" in
       "'") in_sq=1 ;;
       '"') in_dq=1 ;;
-      '\\') esc=1 ;;
+      \\) esc=1 ;;
       *) out="$out$c" ;;
     esac
     i=$((i + 1))
@@ -544,7 +564,7 @@ scan_tool() { # path, kind, tool
         '"'*|"'"*) args=${args#?} ;;
       esac
       case "$args" in
-        ' '*|$'\t'*|'<'*|'>'*|'\\'*) : ;;
+        ' '*|$'\t'*|'<'*|'>'*|\\*) : ;;
         *) continue ;;
       esac
       check_invocation "$file" "$line" "$tool" "$args"
@@ -653,7 +673,7 @@ scan_awk() { # path, kind
           esac
         fi
         case "$after" in
-          ' '*|$'\t'*|''|';'*|'|'*|'&'*|')'*|'`'*|'#'*|'<'*|'>'*|'\\'*|'/'*) : ;;
+          ' '*|$'\t'*|''|';'*|'|'*|'&'*|')'*|'`'*|'#'*|'<'*|'>'*|\\*|'/'*) : ;;
           '"'*) : ;;
           "'"*) : ;;
           *) continue ;;

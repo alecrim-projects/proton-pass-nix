@@ -13,21 +13,8 @@
 let
   inherit (pkgs) lib;
 
-  # Paths that are never repository content. Kept in sync with the checker's
-  # own walk in tests/no-regex.sh.
-  notContent = lib.fileset.unions (map
-    (name: lib.fileset.maybeMissing (src + "/${name}"))
-    [
-      ".git"
-      ".codegraph"
-      "target"
-      ".direnv"
-      ".aws"
-      ".agents"
-      ".codex"
-      "__pycache__"
-      ".pytest_cache"
-    ]);
+  # (Non-content directories are now pruned recursively in `walk` below, so
+  # there is no separate notContent set.)
 
   # Gitignored local artefacts and credential files (.gitignore). These must
   # never reach /nix/store through a local run (mode 0444, world-readable)
@@ -44,12 +31,30 @@ let
     || lib.hasSuffix ".swp" name
     || lib.hasSuffix ".swo" name;
 
+  # Non-content directories, pruned at every depth (not just the root): the
+  # checker's own walk prunes them at any depth, so the derivation must agree.
+  excludedDirs = [
+    ".git" ".codegraph" "target" ".direnv"
+    ".aws" ".agents" ".codex" "__pycache__" ".pytest_cache"
+  ];
+
+  walk = dir:
+    lib.fileset.unions (lib.mapAttrsToList (name: type:
+      let path = dir + "/${name}"; in
+      if type == "directory" then
+        if builtins.elem name excludedDirs then
+          lib.fileset.empty
+        else
+          walk path
+      else if type == "regular" && !isArtefact name then
+        path
+      else
+        lib.fileset.empty
+    ) (builtins.readDir dir));
+
   tree = lib.fileset.toSource {
     root = src;
-    fileset = lib.fileset.intersection
-      (lib.fileset.difference src notContent)
-      (lib.fileset.fileFilter (file:
-        file.type == "regular" && !isArtefact file.name) src);
+    fileset = walk src;
   };
 in
 pkgs.runCommand "proton-pass-no-regex" { } ''

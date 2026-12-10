@@ -26,3 +26,6 @@
 .DS_Store
 __pycache__/
 .pytest_cache/
+
+# CodeGraph local index
+/.codegraph/
