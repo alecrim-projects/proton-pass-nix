@@ -157,26 +157,26 @@ mi_root=
 unescaped=
 unescape_mp() { # value
   unescaped=
-  rest=$1
+  urest=$1
   while :; do
-    case "$rest" in
+    case "$urest" in
       *\\*) : ;;
       *) break ;;
     esac
-    head_part=${rest%%\\*}
-    rest=${rest#*\\}
+    head_part=${urest%%\\*}
+    urest=${urest#*\\}
     piece="\\"
     take=0
-    case "${rest:0:3}" in
+    case "${urest:0:3}" in
       040) piece=' '; take=3 ;;
       011) piece=$'\t'; take=3 ;;
       012) piece=$'\n'; take=3 ;;
       134) piece="\\"; take=3 ;;
     esac
-    rest=${rest:take}
+    urest=${urest:take}
     unescaped=$unescaped$head_part$piece
   done
-  unescaped=$unescaped$rest
+  unescaped=$unescaped$urest
 }
 
 read_mountinfo() {
@@ -193,9 +193,11 @@ read_mountinfo() {
     rest=${rest#* }
     mi_parent+=("${rest%% *}")
     rest=${rest#* }
-    mi_rootfield+=("${rest%% *}")   # field 4: the mount's root within its fs
-    rest=${rest#* }
-    rest=${rest#* }
+    rest=${rest#* }                 # skip field 3 (major:minor)
+    raw_root=${rest%% *}            # field 4: the mount's root within its fs
+    unescape_mp "$raw_root"
+    mi_rootfield+=("$unescaped")
+    rest=${rest#* }                 # skip field 4
     raw_mp=${rest%% *}
     rest=${rest#* }
     mi_opts+=("${rest%% *}")
@@ -414,7 +416,7 @@ mode_of() { # path
     return
   fi
   case "$message" in
-    *': Permission denied'*) mode_denied=1 ;;
+    *': Permission denied') mode_denied=1 ;;
   esac
 }
 
@@ -540,12 +542,12 @@ elif case "$issuer_uid" in *[!0-9]*) true ;; *) false ;; esac; then
 elif case "$issuer_gid" in *[!0-9]*) true ;; *) false ;; esac; then
   identity_ok=0
   reason='the issuer gid is not a number'
-elif [ "$uid_real" = "$issuer_uid" ] || [ "$uid_eff" = "$issuer_uid" ] \
-  || [ "$uid_saved" = "$issuer_uid" ] || [ "$uid_fs" = "$issuer_uid" ]; then
+elif [ "$uid_real" -eq "$issuer_uid" ] 2>/dev/null || [ "$uid_eff" -eq "$issuer_uid" ] 2>/dev/null \
+  || [ "$uid_saved" -eq "$issuer_uid" ] 2>/dev/null || [ "$uid_fs" -eq "$issuer_uid" ] 2>/dev/null; then
   identity_ok=0
   reason='a uid is the issuer identity'
-elif [ "$gid_real" = "$issuer_gid" ] || [ "$gid_eff" = "$issuer_gid" ] \
-  || [ "$gid_saved" = "$issuer_gid" ] || [ "$gid_fs" = "$issuer_gid" ]; then
+elif [ "$gid_real" -eq "$issuer_gid" ] 2>/dev/null || [ "$gid_eff" -eq "$issuer_gid" ] 2>/dev/null \
+  || [ "$gid_saved" -eq "$issuer_gid" ] 2>/dev/null || [ "$gid_fs" -eq "$issuer_gid" ] 2>/dev/null; then
   identity_ok=0
   reason='a gid is the issuer identity'
 elif [ "$groups_ok" != 1 ]; then
@@ -644,18 +646,23 @@ for canary in "${canaries[@]}"; do
   if [ "$nosuid" = 1 ] && [ "$nodev" = 1 ] && [ "$noexec" = 1 ]; then
     opts_complete=1
   fi
-  root_ok=1
-  if [ "$cover_rootfield" = "/" ]; then
-    case "$cover_sbopts" in
-      *mode=*)
-        m=${cover_sbopts##*mode=}
-        m=${m%%,*}
-        if [ -n "$m" ] && [ "$m" != "0" ] && [ "$m" != "0000" ]; then
-          root_ok=0
-        fi
-        ;;
-    esac
-  fi
+  root_ok=0
+  case "$cover_rootfield" in
+    */inaccessible/*) root_ok=1 ;;
+    /)
+      # A plain host tmpfs or TemporaryFileSystem= with the default mode has
+      # no mode= key at all; require an explicit mode=0 (stripped of leading
+      # zeros, so mode=000 counts) to accept a root-level mount.
+      case ",$cover_sbopts," in
+        *,mode=*)
+          m=${cover_sbopts##*mode=}
+          m=${m%%,*}
+          while :; do case "$m" in 0?*) m=${m#0} ;; *) break ;; esac; done
+          if [ "$m" = "0" ]; then root_ok=1; fi
+          ;;
+      esac
+      ;;
+  esac
 
   # The mode of the mount point is the third piece of evidence and the only one
   # that needs the path to be reachable. When stat was denied the mount table

@@ -439,7 +439,7 @@ expect_rejected labels-blank 'Set RUNNER_LABELS to visible text that is not an o
   "$token$newline" -e RUNNER_URL=https://github.com/owner/repo -e 'RUNNER_LABELS=   '
 expect_rejected labels-format 'Set RUNNER_LABELS to visible text that is not an option' \
   "$token$newline" -e RUNNER_URL=https://github.com/owner/repo \
-  -e "$(printf 'RUNNER_LABELS=ci\u200b')"
+  -e "$(printf 'RUNNER_LABELS=ci\342\200\213')"
 
 # The same refusals happen before the registration token is read: standard
 # input stays open and empty here, so an entrypoint that read a token first

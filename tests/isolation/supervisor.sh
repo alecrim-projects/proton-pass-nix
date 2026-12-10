@@ -126,7 +126,7 @@ emit() {
 # file the renderer can write is treated as a claim and never as a verdict.
 field() { # file key
   value=
-  if [ -f "$1" ]; then
+  if [ ! -L "$1" ] && [ -f "$1" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         "$2="*) value=${line#*=} ;;
@@ -143,7 +143,7 @@ duplicate_keys() { # file
   duplicate_keys_result=0
   nl=$'\n'
   keys=$nl
-  if [ -f "$1" ]; then
+  if [ ! -L "$1" ] && [ -f "$1" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         *=*) key=${line%%=*} ;;
@@ -162,7 +162,7 @@ duplicate_keys() { # file
 has_token=0
 file_has_token() { # file
   has_token=0
-  if [ -f "$1" ]; then
+  if [ ! -L "$1" ] && [ -f "$1" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         *"$token_value"*) has_token=1 ;;
@@ -175,7 +175,7 @@ file_has_token() { # file
 # and with the token redacted: a diagnostic may never carry it.
 slurp() { # file
   value=
-  if [ -f "$1" ]; then
+  if [ ! -L "$1" ] && [ -f "$1" ]; then
     value=$(tr '\n' '|' < "$1" 2> /dev/null) || value=
   fi
   value=${value//"$token_value"/<redacted>}
@@ -585,8 +585,6 @@ else
 
   if ! wait_for_unit_end "$unit"; then
     emit unit_wait_timeout 1
-    # A unit that never ends is not a clean run.
-    if [ -z "${unit_result:-}" ]; then unit_result=timeout; fi
   else
     emit unit_wait_timeout 0
   fi
@@ -687,7 +685,7 @@ emit units_listed "$units_listed"
 # ---- what the renderer left behind --------------------------------------
 report_file_present=0
 renderer_report_duplicate_keys=0
-if [ -f "$renderer_report" ]; then
+if [ ! -L "$renderer_report" ] && [ -f "$renderer_report" ]; then
   report_file_present=1
   duplicate_keys "$renderer_report"
   renderer_report_duplicate_keys=$duplicate_keys_result
@@ -697,7 +695,7 @@ emit renderer_report_duplicate_keys "$renderer_report_duplicate_keys"
 
 frames_lines=0
 frames_marker=0
-if [ -f "$out/stdout" ]; then
+if [ ! -L "$out/stdout" ] && [ -f "$out/stdout" ]; then
   frames_lines=$(wc -l < "$out/stdout" | tr -d ' ')
   while IFS= read -r line; do
     case "$line" in
@@ -718,7 +716,7 @@ passcli_argv=none
 passcli_argv_has_token=0
 passcli_record_has_token=0
 passcli_duplicate_keys=0
-if [ -f "$out/pass-cli-started" ]; then
+if [ ! -L "$out/pass-cli-started" ] && [ -f "$out/pass-cli-started" ]; then
   passcli_marker=1
   # The whole record is scanned for the token before any single line of it is
   # trusted: a record that carries the token anywhere is not evidence of a
@@ -851,6 +849,7 @@ if [ "$report_file_present" = 1 ] && [ "${allowed:-}" = 1 ] \
   && [ "$passcli_marker" = 1 ] && [ "$passcli_evidence_ok" = 1 ] \
   && [ "$renderer_report_duplicate_keys" = 0 ] \
   && [ "$record_present" = 1 ] && [ "$record_duplicate_keys" = 0 ] \
+  && [ "${unit_wait_timeout:-0}" = 0 ] \
   && [ "${collector_uid:-}" = 0 ] \
   && [ "$record_unit" = "$unit" ] && [ -z "$record_job" ] \
   && [ "$unit_result" = success ] && [ "$exec_main_code" = exited ] \

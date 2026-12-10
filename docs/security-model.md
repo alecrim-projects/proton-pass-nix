@@ -441,7 +441,7 @@ register a runner nobody asked for.
 
 The crate's pure modules — the validators, the spec, the frame protocol and the
 token — are unit-tested, and the package build runs those tests: at this
-revision 103 library tests and 3 tests in the runtime entry point pass. They pin
+revision 110 library tests and 3 tests in the runtime entry point pass. They pin
 the following, and nothing in the module calls any of it yet.
 
 **Character classes** (`src/validate.rs`). Every class is checked by hand, one
@@ -479,18 +479,20 @@ which also refuses the root path alone, a doubled slash and a trailing slash:
 `/var/lib/../../etc/shadow` is refused here rather than left for the installer
 to resolve, and the empty path has a variant of its own. `base`, `pending`,
 `manifest` and every file's `path` must be pairwise distinct, which has its own
-error variant too: two entries that resolve to one destination would let the
+error variant too: two entries with the same lexical destination would let the
 second overwrite the first, and a file whose destination is the pending file or
-the manifest would be read as one of them. A grant component admits the ASCII
+the manifest would be read as one of them. The check is lexical: symlinks, bind
+mounts and case-insensitive file systems are the installer's problem. A grant component admits the ASCII
 space and refuses every other whitespace character — the separators U+00A0,
 U+2028 and U+2029 among them, which a notice that checks only for control
 characters would print as ordinary text — refuses a component made of nothing
 but spaces, and refuses the Unicode format characters in addition to the empty
-value, a leading dash, `/`, `{`, `}` and any control character. That format
-class is the invisible and bidirectional-control one — the zero-width
-characters, the embeddings, the overrides and the isolates, the soft hyphen and
-the byte-order mark among them — so a hostile flake cannot make the operator's
-grant notice show something other than what was granted. The space is admitted
+value, a leading dash, `/`, `{`, `}` and any control character. That
+invisible class is the one `crate::token::is_format_character` defines — 435
+code points in all, the format characters plus the non-format invisible ones
+such as the variation selectors and the blank fillers — so a hostile flake
+cannot make the operator's grant notice show something other than what was
+granted. The space is admitted
 because the module's own extraction of a `pass://` reference admits it and a
 Proton Pass item may be named with spaces. No refusal carries a value from the
 document, except the schema version number.
@@ -502,12 +504,14 @@ the right of the separator is unpadded URL-safe base64 whose trailing bits are
 canonical, so a key that decodes to the same bytes as its canonical form while
 being a different string is refused. An id that may reach an argument vector is
 non-empty, at most 128 bytes, does not start with a dash, and carries no Unicode
-control character, no Unicode whitespace and no Unicode format character — the
+control character, no Unicode whitespace and no invisible character — the
 Unicode classes on purpose, so a C1 control, a Unicode separator and an
 invisible or bidirectional-control character are refused with their ASCII
-counterparts. An id also refuses any `/` and any `..` sequence: an id that may be
-joined onto a directory must not be able to name another one, and a single dot
-is not path syntax and stays an ordinary character. The format class is the one
+counterparts. The invisible class is the 435-code-point one defined in
+`crate::token::is_format_character`. An id also refuses any `/`, any `..` sequence and a value that is exactly `.`:
+an id that may be joined onto a directory must not be able to name the
+directory itself or another one. A dot that is part of a longer id is an
+ordinary character. The format class is the one
 the grant validator refuses as well; it is written out by hand in this module,
 so that the crate's dependencies stay one-way. The token type has no debug
 output, and no error variant carries input.
@@ -610,9 +614,11 @@ data.
   the self-report — the prefixed keys, the refusal of a duplicate key, the
   hex-encoded argument vector, the digest of the token, the scan of the whole
   CLI record and the scan of every file in the output directory — hold in every
-  run and are provoked by none. What a forged self-report cannot satisfy is the
-  record; the record directory is pinned by the record suite's `forge` scenario,
-  and the output directory is not pinned by anything.
+  run and are provoked by none. A renderer that exits cleanly can forge every
+  one of those files, the digest included, because it holds the real token on
+  standard input; the record only proves abnormal termination. The record
+  directory is pinned by the record suite's `forge` scenario, and the output
+  directory is not pinned by anything.
 - **The guard on the issuer's gid and the digest of the token are asserted, not
   provoked.** No scenario gives the renderer a gid equal to the issuer's — the
   one scenario that runs without a unit picks an id that avoids the issuer's uid

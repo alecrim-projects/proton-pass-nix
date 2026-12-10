@@ -37,7 +37,7 @@ let
     name == ".DS_Store"
     || name == "result"
     || lib.hasPrefix "result-" name
-    || (lib.hasPrefix ".env" name && name != ".env.example" && name != ".env.sample")
+    || (name == ".env" || (lib.hasPrefix ".env." name && name != ".env.example" && name != ".env.sample"))
     || lib.hasSuffix ".token" name
     || lib.hasSuffix ".pat" name
     || lib.hasSuffix "~" name

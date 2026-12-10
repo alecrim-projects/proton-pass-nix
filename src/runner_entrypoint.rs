@@ -222,44 +222,14 @@ fn is_runner_group(group: &str) -> bool {
     })
 }
 
-/// Whether `character` is a Unicode format character, the general category Cf.
-///
-/// A format character has no visible width of its own and can hide or reorder
-/// what surrounds it: a name that carries one is not the name an operator reads
-/// in the runner list. The standard library has no predicate for this category,
-/// so the category is spelled out here, range by range.
-fn is_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
-}
-
 /// Whether `character` is a graphic character: a letter, a mark, a number, a
 /// punctuation mark or a symbol. A separator, a control character and a format
-/// character are not graphic.
+/// character are not graphic. The format class is the one `crate::token`
+/// defines; it is not spelled out here again, so the two cannot drift.
 fn is_graphic(character: char) -> bool {
-    !character.is_whitespace() && !character.is_control() && !is_format(character)
+    !character.is_whitespace()
+        && !character.is_control()
+        && !crate::token::is_format_character(character)
 }
 
 /// Whether `value` may be handed to the configuration step as a runner name or
@@ -276,10 +246,16 @@ fn is_runner_identity(value: &str) -> bool {
     if value.starts_with('-') {
         return false;
     }
-    if value.chars().any(|character| character.is_control() || is_format(character)) {
+    if value
+        .chars()
+        .any(|character| character.is_control() || crate::token::is_format_character(character))
+    {
         return false;
     }
-    value.chars().any(is_graphic)
+    // A comma-separated value (the labels) has to carry a graphic character in
+    // every segment, so "," or " , " cannot replace the defaults with blank
+    // labels. A value without a comma is a single segment.
+    value.split(',').all(|segment| segment.chars().any(is_graphic))
 }
 
 /// Decide the registration scope from `RUNNER_URL` and `RUNNER_GROUP`.
@@ -1073,11 +1049,11 @@ mod tests {
         }
         // The ends of the ranges that are spelled out are format characters
         // too, and the characters around them are not.
-        for character in ['\u{5ff}', '\u{606}', '\u{200a}', '\u{2010}', '\u{2029}', '\u{2065}'] {
-            assert!(!is_format(character), "{character:?}");
+        for character in ['\u{5ff}', '\u{606}', '\u{200a}', '\u{2010}', '\u{2029}', '\u{2070}'] {
+            assert!(!crate::token::is_format_character(character), "{character:?}");
         }
         for character in ['\u{ad}', '\u{600}', '\u{605}', '\u{200b}', '\u{200f}', '\u{2064}'] {
-            assert!(is_format(character), "{character:?}");
+            assert!(crate::token::is_format_character(character), "{character:?}");
         }
     }
 

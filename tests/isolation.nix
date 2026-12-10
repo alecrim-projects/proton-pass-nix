@@ -655,11 +655,13 @@ pkgs.testers.runNixOSTest {
           and rfield(r, "canary1_mode_ok") == "1"
           and rfield(r, "canary1_fstype") == "tmpfs"
           and rfield(r, "canary1_opts_ro") == "1"
-          and rfield(r, "canary1_mp") == field(r, "session"),
+          and rfield(r, "canary1_mp") == field(r, "session")
+          and "/inaccessible/" in rfield(r, "canary1_rootfield"),
           "mp=" + rfield(r, "canary1_mp")
           + " fstype=" + rfield(r, "canary1_fstype")
           + " opts=" + rfield(r, "canary1_opts")
           + " sbopts=" + rfield(r, "canary1_sbopts")
+          + " rootfield=" + rfield(r, "canary1_rootfield")
           + " mode_ok=" + rfield(r, "canary1_mode_ok"))
     check("private ancestor: the canary behind the mask is hidden",
           rfield(r, "canary_ok") == "1" and rfield(r, "canary1_readable") == "0",

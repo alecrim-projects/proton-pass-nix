@@ -290,6 +290,30 @@ lex_invocation() { # text
         if [ -n "$token" ]; then printf '%s\n' "$token"; fi
         return 0
         ;;
+      '<' | '>')
+        # Redirection: emit the current token, then skip the operator and
+        # its target word so they are not glued onto a preceding option.
+        if [ -n "$token" ]; then printf '%s\n' "$token"; token=""; fi
+        i=$((i + 1))
+        # attached target (e.g. </dev/null)
+        while [ "$i" -lt "$len" ]; do
+          c=${s:$i:1}
+          case "$c" in ' '|$'\t') break ;; esac
+          i=$((i + 1))
+        done
+        # skip whitespace
+        while [ "$i" -lt "$len" ]; do
+          c=${s:$i:1}
+          case "$c" in ' '|$'\t') i=$((i + 1)) ;; *) break ;; esac
+        done
+        # skip the separate target word (e.g. < /dev/null)
+        while [ "$i" -lt "$len" ]; do
+          c=${s:$i:1}
+          case "$c" in ' '|$'\t') break ;; esac
+          i=$((i + 1))
+        done
+        continue
+        ;;
       '$')
         token="$token$c"
         if [ "${s:$((i + 1)):1}" = "(" ]; then
@@ -331,45 +355,26 @@ lex_invocation() { # text
   done
   if [ -n "$token" ]; then printf '%s\n' "$token"; fi
 }
-
-# Unquote a single token: strip one layer of surrounding quotes and resolve
-# backslash escapes outside quotes.
-unquote_token() {
-  local t=$1
-  case "$t" in
-    \'*\') t=${t#?}; t=${t%?} ;;
-    \"*\") t=${t#?}; t=${t%?} ;;
-  esac
-  printf '%s' "$t"
-}
-
-# Is this token a redirection (e.g. 2>/dev/null, <file, <<<x)?
-is_redirection() {
-  case "$1" in
-    [0-9]*'<'*|[0-9]*'>'*|'<'*|'>'*) return 0 ;;
-  esac
-  return 1
-}
-
+# One invocation of the search tool or of the stream editor. The remainder of
+# the line is cut at the earliest unquoted command or comment separator first,
+# so a -F that belongs to another command, to a trailing comment or to the
+# pattern itself cannot vouch for this invocation. What is left has to carry -F
+# or --fixed-strings among its leading option tokens, and no banned option.
 check_invocation() { # path, line, tool, text after the tool name
   file=$1; line=$2; tool=$3
   shift 3
-  # Reassemble the remainder (it was passed as a single quoted argument).
   remainder=$*
-
-  # Join backslash-continued lines is handled by the caller before scanning;
-  # here we only lex this one logical line.
 
   if [ "$tool" = grep ]; then
     banned=$grep_banned_short
     need_fixed=1
-    value_opts=$short_with_value
-    long_value_opts=$long_with_value
+    value_opts="e f m A B C D d"
+    long_value_opts="$long_with_value --exclude-dir"
   else
     banned=$sed_banned_short
     need_fixed=0
-    value_opts=$short_with_value
-    long_value_opts=$long_with_value
+    value_opts="e f l"
+    long_value_opts="--expression --file --line-length"
   fi
 
   fixed=0
@@ -379,29 +384,28 @@ check_invocation() { # path, line, tool, text after the tool name
   tokens=$(lex_invocation "$remainder")
 
   # Scan every option token up to --; do not stop at positional tokens (GNU
-  # permutes options). Skip redirections.
+  # permutes options). Skip redirections. Value-taking options consume their
+  # argument, so it is never read as an option.
   in_opts=1
+  skip_next=0
   while IFS= read -r tok; do
     [ -n "$tok" ] || continue
+    if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
     if [ "$in_opts" = 0 ]; then continue; fi
-    case "$tok" in
+    utok=$(unquote_token "$tok")
+    case "$utok" in
       --) in_opts=0; continue ;;
     esac
-    # redirections
-    if is_redirection "$tok"; then continue; fi
-    # strip a leading assignment like FOO=bar? keep simple
-    case "$tok" in
+    if is_redirection "$utok"; then continue; fi
+    case "$utok" in
       --*)
-        name=${tok%%=*}
-        # unambiguous prefix match against banned long options
+        name=${utok%%=*}
         for bl in $banned_long; do
           case "$bl" in
             "$name") bad="$bad $bl"; break ;;
           esac
-          # prefix: name is a proper prefix of a banned long option
           case "$bl" in
-            "$name"*) 
-              # only if unambiguous: count matches
+            "$name"*)
               matches=0
               for bl2 in $banned_long; do
                 case "$bl2" in "$name"*) matches=$((matches + 1)) ;; esac
@@ -411,22 +415,20 @@ check_invocation() { # path, line, tool, text after the tool name
           esac
         done
         if [ "$name" = "--fixed-strings" ]; then fixed=1; fi
-        # value-taking?
         if in_list "$name" "$long_value_opts"; then
-          case "$tok" in
+          case "$utok" in
             *=*) : ;;
-            *) : ;; # value is next token; we still scan it (it won't start with - usually)
+            *) skip_next=1 ;;
           esac
         fi
         ;;
       -?*)
-        cluster=${tok#-}
-        # handle --foo already above; here single dash cluster
+        cluster=${utok#-}
         while [ -n "$cluster" ]; do
           c=${cluster%"${cluster#?}"}
           cluster=${cluster#?}
-          if in_list "$c" "$short_with_value"; then
-            # rest of cluster or next token is the value
+          if in_list "$c" "$value_opts"; then
+            if [ -z "$cluster" ]; then skip_next=1; fi
             break
           fi
           if in_list "$c" "$banned"; then bad="$bad $c"; fi
@@ -440,7 +442,6 @@ check_invocation() { # path, line, tool, text after the tool name
   done <<< "$tokens"
 
   if [ -n "$bad" ]; then
-    # dedupe
     uniq=""
     for b in $bad; do
       case " $uniq " in *" $b "*) : ;; *) uniq="$uniq $b" ;; esac
@@ -451,6 +452,36 @@ check_invocation() { # path, line, tool, text after the tool name
   if [ "$need_fixed" = 1 ] && [ "$fixed" = 0 ]; then
     record "$file" "$line" "grep without -F"
   fi
+}
+
+# Unquote a single token: strip one layer of surrounding quotes and resolve
+# backslash escapes outside quotes.
+unquote_token() {
+  local t=$1
+  case "$t" in
+    \'*\') t=${t#?}; t=${t%?} ;;
+    \"*\") t=${t#?}; t=${t%?} ;;
+  esac
+  # resolve backslash escapes
+  local out="" i=0 c
+  while [ "$i" -lt "${#t}" ]; do
+    c=${t:$i:1}
+    if [ "$c" = "\\" ] && [ "$i" -lt $((${#t} - 1)) ]; then
+      out="$out${t:$((i + 1)):1}"
+      i=$((i + 2))
+    else
+      out="$out$c"
+      i=$((i + 1))
+    fi
+  done
+  printf '%s' "$out"
+}
+
+is_redirection() {
+  case "$1" in
+    [0-9]*'<'*|[0-9]*'>'*|'<'*|'>'*) return 0 ;;
+  esac
+  return 1
 }
 # Every occurrence of the tool name on a line is checked, not only the first
 # one: a reference such as pkgs.gnugrep must neither hide a real invocation
@@ -497,7 +528,35 @@ scan_tool() { # path, kind, tool
       esac
       check_invocation "$file" "$line" "$tool" "$args"
     done
-  done < <(grep -Fn -- "$tool" "$root/$file" 2>/dev/null)
+  done < <(
+    # Join backslash-continued lines, keeping the first line's number, so a
+    # banned option on a continuation line is not invisible.
+    lineno=0
+    pending=
+    pending_lineno=0
+    while IFS= read -r raw || [ -n "$raw" ]; do
+      lineno=$((lineno + 1))
+      if [ -z "$pending" ]; then
+        pending=$raw
+        pending_lineno=$lineno
+      else
+        pending=$pending$raw
+      fi
+      # If the accumulated line ends in an odd number of backslashes, it
+      # continues on the next physical line.
+      case "$pending" in
+        *\\)
+          pending=${pending%\\}
+          continue
+          ;;
+      esac
+      printf '%s:%s\n' "$pending_lineno" "$pending"
+      pending=
+    done < "$root/$file"
+    if [ -n "$pending" ]; then
+      printf '%s:%s\n' "$pending_lineno" "$pending"
+    fi
+  ) | grep -F -- "$tool" 2>/dev/null
 }
 
 # A dependency named regex in the crate manifest or the lock file. No line of
@@ -541,19 +600,31 @@ scan_awk() { # path, kind
       case "$text" in
         *no-regex-ok*) markers=$((markers + 1)); continue ;;
       esac
-      # word boundary: preceding char must not be a word char
-      before=${text%%"$tool"*}
-      if [ -n "$before" ]; then
-        case "${before: -1}" in
-          [A-Za-z0-9_.-]) continue ;;
+      # Loop over every occurrence on the line, as scan_tool does.
+      rest=$text
+      while :; do
+        case "$rest" in
+          *"$tool"*) : ;;
+          *) break ;;
         esac
-      fi
-      after=${text#*"$tool"}
-      case "$after" in
-        ' '*|$'\t'*|'') : ;;
-        *) continue ;;
-      esac
-      record "$file" "$line" "$tool"
+        before=${rest%%"$tool"*}
+        after=${rest#*"$tool"}
+        rest=$after
+        if [ -n "$before" ]; then
+          case "${before: -1}" in
+            [A-Za-z0-9_]) continue ;;
+          esac
+        fi
+        case "$after" in
+          ' '*|$'\t'*|''|';'*|'|'*|'&'*|')'*|'`'*|'#'*|'<'*|'>'*|'\\'*|'/'*) : ;;
+          '"'*) : ;;
+          "'"*) : ;;
+          *) continue ;;
+        esac
+        record "$file" "$line" "$tool"
+        # Only record once per line per tool to avoid spam; but scan_tool
+        # records per occurrence. Keep parity: record per occurrence.
+      done
     done < <(grep -Fn -- "$tool" "$root/$file" 2>/dev/null)
   done
 }
@@ -621,8 +692,8 @@ while IFS= read -r file; do
       scan_awk "$file" shell
       ;;
     markdown)
-      # No comment skip: a # heading is not a comment, and a fenced block
-      # is scanned with the language it names.
+      # No comment skip: a # heading is not a comment. Fenced code blocks are
+      # not language-checked today; only the shell rules apply to every line.
       scan_patterns "$file" markdown "$shell_banned"
       scan_tool "$file" markdown grep
       scan_tool "$file" markdown sed
@@ -651,6 +722,11 @@ done < <(cd "$root" && find . -type f \
   -not -path './.codegraph' -not -path './.codegraph/*' \
   -not -path './target' -not -path './target/*' \
   -not -path './.direnv' -not -path './.direnv/*' \
+  -not -path '*/.aws' -not -path '*/.aws/*' \
+  -not -path '*/.agents' -not -path '*/.agents/*' \
+  -not -path '*/.codex' -not -path '*/.codex/*' \
+  -not -path '*/__pycache__' -not -path '*/__pycache__/*' \
+  -not -path '*/.pytest_cache' -not -path '*/.pytest_cache/*' \
   -printf '%P\n' | LC_ALL=C sort)
 
 # The backlog is a ratchet: a file that is clean has to leave it.
