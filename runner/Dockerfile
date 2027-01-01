@@ -7,7 +7,7 @@
 #
 # Only the files the entrypoint build needs are copied into the build stage.
 
-FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS nix
+FROM ghcr.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS nix
 
 # The entrypoint binary is built inside the image, against the nixpkgs revision
 # the tests already pin, so no binary is ever copied from a host. The build goes
@@ -15,7 +15,7 @@ FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5
 # when the package's version or build flags change. The build is static: the
 # Ubuntu stage below runs it without carrying a toolchain or a libc of its own
 # along.
-FROM ghcr.io/nixos/nix:2.36.0@sha256:746280551ddc1c72177d1a597c05eacac86dfaa18d5d649bf86411278bcd5470 AS build
+FROM ghcr.io/nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS build
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock package.nix ./
